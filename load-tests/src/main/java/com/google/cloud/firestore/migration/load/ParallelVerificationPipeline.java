@@ -16,30 +16,94 @@
 
 package com.google.cloud.firestore.migration.load;
 
+import com.google.api.gax.rpc.ApiException;
+import com.google.api.gax.rpc.ServerStream;
+import com.google.api.gax.rpc.StatusCode;
+import com.google.cloud.firestore.v1.FirestoreClient;
+import com.google.firestore.v1.Cursor;
 import com.google.firestore.v1.Document;
+import com.google.firestore.v1.PartitionQueryRequest;
+import com.google.firestore.v1.RunQueryRequest;
+import com.google.firestore.v1.RunQueryResponse;
+import com.google.firestore.v1.StructuredQuery;
+import com.google.firestore.v1.Value;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import java.io.IOException;
+import java.io.Serializable;
+import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.TreeMap;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.PipelineResult;
 import org.apache.beam.sdk.io.TextIO;
-import org.apache.beam.sdk.io.gcp.firestore.FirestoreIO;
-import org.apache.beam.sdk.transforms.*;
-import org.apache.beam.sdk.transforms.join.CoGbkResult;
-import org.apache.beam.sdk.transforms.join.CoGroupByKey;
-import org.apache.beam.sdk.transforms.join.KeyedPCollectionTuple;
-import org.apache.beam.sdk.values.*;
+import org.apache.beam.sdk.metrics.Counter;
+import org.apache.beam.sdk.metrics.MetricNameFilter;
+import org.apache.beam.sdk.metrics.MetricQueryResults;
+import org.apache.beam.sdk.metrics.MetricResult;
+import org.apache.beam.sdk.metrics.Metrics;
+import org.apache.beam.sdk.metrics.MetricsFilter;
 import org.apache.beam.sdk.options.Default;
 import org.apache.beam.sdk.options.Description;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.Validation.Required;
+import org.apache.beam.sdk.transforms.Combine;
+import org.apache.beam.sdk.transforms.Count;
+import org.apache.beam.sdk.transforms.Create;
+import org.apache.beam.sdk.transforms.DoFn;
+import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.Reshuffle;
+import org.apache.beam.sdk.transforms.Sample;
+import org.apache.beam.sdk.transforms.Sum;
+import org.apache.beam.sdk.transforms.View;
+import org.apache.beam.sdk.transforms.join.CoGbkResult;
+import org.apache.beam.sdk.transforms.join.CoGroupByKey;
+import org.apache.beam.sdk.transforms.join.KeyedPCollectionTuple;
+import org.apache.beam.sdk.values.KV;
+import org.apache.beam.sdk.values.PCollection;
+import org.apache.beam.sdk.values.PCollectionView;
+import org.apache.beam.sdk.values.TupleTag;
 
-import java.math.BigInteger;
-import java.security.MessageDigest;
-import java.util.Objects;
-import java.util.Set;
-import java.util.TreeMap;
-import java.util.logging.Logger;
-
+/**
+ * Standard-to-Standard parallel verification pipeline comparing source and destination Firestore
+ * databases across 100 hash shards and emitting a deterministically ordered diff report.
+ *
+ * <p>Uses GAPIC {@link FirestoreClient} directly inside {@link PartitionQueryDoFn} and {@link
+ * RunQueryDoFn} so each RPC derives its own {@code x-goog-request-params} routing header from
+ * {@code parent} (supporting two different projects/databases in one Beam job) and preserves {@code
+ * read_time} on both {@code PartitionQuery} and every generated {@code RunQuery} partition.
+ */
 public class ParallelVerificationPipeline {
     private static final Logger LOG = Logger.getLogger(ParallelVerificationPipeline.class.getName());
+    static final int NUM_SHARDS = 100;
+    static final int MAX_SAMPLED_SHARDS = 100;
+    static final int MAX_DIFF_LINES_IN_REPORT = 10_000;
+    static final BigInteger MOD_2_256 = BigInteger.ONE.shiftLeft(256);
+    static final String MISMATCH_METRIC_NAMESPACE = "verification";
+    static final String MISMATCH_METRIC_NAME = "mismatching_shards";
+    static final int MAX_CONSECUTIVE_STREAM_FAILURES = 10;
+    static final int MAX_STREAM_RESUMPTIONS = 1_000;
+    private static final long BASE_RETRY_DELAY_MS = 200L;
+    private static final long MAX_RETRY_DELAY_MS = 10_000L;
+    private static final long PROGRESS_RESUME_DELAY_MS = 100L;
+    private static final String SELF_DB_REF_PREFIX = "__SELF_DB__/";
 
     public interface VerificationOptions extends PipelineOptions {
         @Description("Source Project ID")
@@ -62,18 +126,9 @@ public class ParallelVerificationPipeline {
         String getDestDatabase();
         void setDestDatabase(String value);
 
-        @Description("Collection Name to verify")
+        @Description("Collection Name to verify (leave empty or '*' for full database including all nested subcollections)")
         String getCollectionName();
         void setCollectionName(String value);
-
-        @Description("Mode: hash or diff")
-        @Default.String("hash")
-        String getMode();
-        void setMode(String value);
-
-        @Description("Comma separated list of shard IDs to diff (e.g. 1,23,45). Empty means all.")
-        String getShards();
-        void setShards(String value);
 
         @Description("Output Report Path (use gs://... for Dataflow)")
         @Default.String("detailed-diff-report.txt")
@@ -87,11 +142,11 @@ public class ParallelVerificationPipeline {
 
     public static void main(String[] args) {
         VerificationOptions options = PipelineOptionsFactory.fromArgs(args).withValidation().as(VerificationOptions.class);
-        String collection = (options.getCollectionName() != null) ? options.getCollectionName() : "test_data";
+        String collection = options.getCollectionName();
 
         com.google.protobuf.Timestamp readTime = null;
         if (options.getReadTimestamp() != null && !options.getReadTimestamp().isEmpty()) {
-            java.time.Instant instant = java.time.Instant.parse(options.getReadTimestamp());
+            Instant instant = Instant.parse(options.getReadTimestamp());
             readTime = com.google.protobuf.Timestamp.newBuilder()
                     .setSeconds(instant.getEpochSecond())
                     .setNanos(instant.getNano())
@@ -100,17 +155,53 @@ public class ParallelVerificationPipeline {
 
         Pipeline p = Pipeline.create(options);
 
-        PCollection<Document> srcDocsRaw = readFirestore(p, options.getSourceProject(), options.getSourceDatabase(), collection, "Read Source DB", readTime);
-        PCollection<Document> dstDocsRaw = readFirestore(p, options.getDestProject(), options.getDestDatabase(), collection, "Read Dest DB", readTime);
+        PCollection<Document> srcDocsRaw = readFirestore(
+                p, options.getSourceProject(), options.getSourceDatabase(), collection, "Read Source DB", readTime);
+        PCollection<Document> dstDocsRaw = readFirestore(
+                p, options.getDestProject(), options.getDestDatabase(), collection, "Read Dest DB", readTime);
 
-        // Extract Shards Metrics
-        PCollection<KV<Integer, ShardMetrics>> srcShards = srcDocsRaw.apply("Extract Source Shard Hash", ParDo.of(new ShardHashFn()))
+        PCollection<String> reportLines = buildVerificationReport(p, srcDocsRaw, dstDocsRaw);
+        reportLines.apply("Write Detailed Report", TextIO.write().to(options.getReportPath()).withoutSharding());
+
+        PipelineResult result = p.run();
+        PipelineResult.State finalState = result.waitUntilFinish();
+        if (finalState != PipelineResult.State.DONE) {
+            throw new RuntimeException("Verification pipeline did not finish cleanly: " + finalState);
+        }
+
+        long mismatchingShards = extractMismatchCount(result);
+        if (mismatchingShards > 0) {
+            throw new RuntimeException(
+                    "Verification failed: " + mismatchingShards + " mismatching shard(s) detected. See report at: " + options.getReportPath());
+        }
+        LOG.info("Verification succeeded with 0 mismatching shards.");
+    }
+
+    private static long extractMismatchCount(PipelineResult result) {
+        MetricQueryResults metrics = result.metrics().queryMetrics(
+                MetricsFilter.builder()
+                        .addNameFilter(MetricNameFilter.named(MISMATCH_METRIC_NAMESPACE, MISMATCH_METRIC_NAME))
+                        .build());
+        long total = 0;
+        for (MetricResult<Long> counter : metrics.getCounters()) {
+            Long committed = counter.getCommitted() != null ? counter.getCommitted() : counter.getAttempted();
+            if (committed != null) {
+                total += committed;
+            }
+        }
+        return total;
+    }
+
+    static PCollection<String> buildVerificationReport(
+            Pipeline p, PCollection<Document> srcDocsRaw, PCollection<Document> dstDocsRaw) {
+        PCollection<KV<Integer, ShardMetrics>> srcShards = srcDocsRaw
+                .apply("Extract Source Shard Hash", ParDo.of(new ShardHashFn()))
                 .apply("Sum Source Shards", Combine.perKey(new ShardMetricsCombineFn()));
 
-        PCollection<KV<Integer, ShardMetrics>> dstShards = dstDocsRaw.apply("Extract Dest Shard Hash", ParDo.of(new ShardHashFn()))
+        PCollection<KV<Integer, ShardMetrics>> dstShards = dstDocsRaw
+                .apply("Extract Dest Shard Hash", ParDo.of(new ShardHashFn()))
                 .apply("Sum Dest Shards", Combine.perKey(new ShardMetricsCombineFn()));
 
-        // Join checksums
         final TupleTag<ShardMetrics> srcTag = new TupleTag<>();
         final TupleTag<ShardMetrics> dstTag = new TupleTag<>();
 
@@ -119,83 +210,100 @@ public class ParallelVerificationPipeline {
                 .and(dstTag, dstShards)
                 .apply("Join Shards Checksum", CoGroupByKey.create());
 
-        // 1. Generate the complete sharded manifest breakdown
-        PCollection<String> shardBreakdown = joinedShards.apply("Format Shard Metrics Lines", ParDo.of(new DoFn<KV<Integer, CoGbkResult>, String>() {
-            @ProcessElement
-            public void processElement(ProcessContext c) {
-                int shardId = c.element().getKey();
-                CoGbkResult result = c.element().getValue();
+        PCollection<KV<Integer, String>> shardBreakdown = joinedShards.apply(
+                "Format Shard Metrics Lines",
+                ParDo.of(new DoFn<KV<Integer, CoGbkResult>, KV<Integer, String>>() {
+                    @ProcessElement
+                    public void processElement(ProcessContext c) {
+                        int shardId = c.element().getKey();
+                        CoGbkResult result = c.element().getValue();
 
-                ShardMetrics srcMetric = result.getOnly(srcTag, null);
-                ShardMetrics dstMetric = result.getOnly(dstTag, null);
+                        ShardMetrics srcMetric = result.getOnly(srcTag, null);
+                        ShardMetrics dstMetric = result.getOnly(dstTag, null);
 
-                long srcCount = (srcMetric != null) ? srcMetric.count : 0;
-                long dstCount = (dstMetric != null) ? dstMetric.count : 0;
-                String srcHash = (srcMetric != null) ? srcMetric.hash : "0";
-                String dstHash = (dstMetric != null) ? dstMetric.hash : "0";
-                boolean mismatch = srcCount != dstCount || !Objects.equals(srcHash, dstHash);
+                        long srcCount = (srcMetric != null) ? srcMetric.count : 0;
+                        long dstCount = (dstMetric != null) ? dstMetric.count : 0;
+                        String srcHash = (srcMetric != null) ? srcMetric.hash : "0";
+                        String dstHash = (dstMetric != null) ? dstMetric.hash : "0";
+                        boolean mismatch = srcCount != dstCount || !Objects.equals(srcHash, dstHash);
 
-                c.output(String.format("  - Shard %02d: SrcCount=%-8d DstCount=%-8d Mismatch=%b", shardId, srcCount, dstCount, mismatch));
-            }
-        }));
+                        c.output(KV.of(
+                                shardId,
+                                String.format("  - Shard %02d: SrcCount=%-8d DstCount=%-8d Mismatch=%b", shardId, srcCount, dstCount, mismatch)));
+                    }
+                }));
 
-        PCollection<Integer> mismatchingShards = joinedShards.apply("Compare Shard Checksums", ParDo.of(new DoFn<KV<Integer, CoGbkResult>, Integer>() {
-            @ProcessElement
-            public void processElement(ProcessContext c) {
-                int shardId = c.element().getKey();
-                CoGbkResult result = c.element().getValue();
+        PCollection<Integer> mismatchingShards = joinedShards.apply(
+                "Compare Shard Checksums",
+                ParDo.of(new DoFn<KV<Integer, CoGbkResult>, Integer>() {
+                    private final Counter mismatchCounter = Metrics.counter(MISMATCH_METRIC_NAMESPACE, MISMATCH_METRIC_NAME);
 
-                ShardMetrics srcMetric = result.getOnly(srcTag, null);
-                ShardMetrics dstMetric = result.getOnly(dstTag, null);
+                    @ProcessElement
+                    public void processElement(ProcessContext c) {
+                        int shardId = c.element().getKey();
+                        CoGbkResult result = c.element().getValue();
 
-                long srcCount = (srcMetric != null) ? srcMetric.count : 0;
-                long dstCount = (dstMetric != null) ? dstMetric.count : 0;
-                String srcHash = (srcMetric != null) ? srcMetric.hash : "0";
-                String dstHash = (dstMetric != null) ? dstMetric.hash : "0";
+                        ShardMetrics srcMetric = result.getOnly(srcTag, null);
+                        ShardMetrics dstMetric = result.getOnly(dstTag, null);
 
-                if (srcCount != dstCount || !Objects.equals(srcHash, dstHash)) {
-                    c.output(shardId);
-                }
-            }
-        }));
+                        long srcCount = (srcMetric != null) ? srcMetric.count : 0;
+                        long dstCount = (dstMetric != null) ? dstMetric.count : 0;
+                        String srcHash = (srcMetric != null) ? srcMetric.hash : "0";
+                        String dstHash = (dstMetric != null) ? dstMetric.hash : "0";
 
-        // Compute total counts (as side inputs)
-        PCollection<Long> totalSrcCount = srcShards.apply("Extract Source Counts", ParDo.of(new DoFn<KV<Integer, ShardMetrics>, Long>() {
-            @ProcessElement
-            public void processElement(ProcessContext c) {
-                c.output(c.element().getValue().count);
-            }
-        })).apply("Sum Total Source Counts", Combine.globally(Sum.ofLongs()));
-        PCollectionView<Long> totalSrcCountView = totalSrcCount.apply("Create Src View", View.asSingleton());
+                        if (srcCount != dstCount || !Objects.equals(srcHash, dstHash)) {
+                            mismatchCounter.inc();
+                            c.output(shardId);
+                        }
+                    }
+                }));
 
-        PCollection<Long> totalDstCount = dstShards.apply("Extract Dest Counts", ParDo.of(new DoFn<KV<Integer, ShardMetrics>, Long>() {
-            @ProcessElement
-            public void processElement(ProcessContext c) {
-                c.output(c.element().getValue().count);
-            }
-        })).apply("Sum Total Dest Counts", Combine.globally(Sum.ofLongs()));
-        PCollectionView<Long> totalDstCountView = totalDstCount.apply("Create Dst View", View.asSingleton());
+        PCollectionView<Long> totalSrcCountView = srcShards
+                .apply("Extract Source Counts", ParDo.of(new DoFn<KV<Integer, ShardMetrics>, Long>() {
+                    @ProcessElement
+                    public void processElement(ProcessContext c) {
+                        c.output(c.element().getValue().count);
+                    }
+                }))
+                .apply("Sum Total Source Counts", Combine.globally(Sum.ofLongs()))
+                .apply("Create Src View", View.asSingleton());
 
-        PCollection<Long> mismatchCount = mismatchingShards.apply("Count Mismatches", Count.globally());
-        PCollectionView<Long> mismatchCountView = mismatchCount.apply("Create Mismatch View", View.asSingleton());
+        PCollectionView<Long> totalDstCountView = dstShards
+                .apply("Extract Dest Counts", ParDo.of(new DoFn<KV<Integer, ShardMetrics>, Long>() {
+                    @ProcessElement
+                    public void processElement(ProcessContext c) {
+                        c.output(c.element().getValue().count);
+                    }
+                }))
+                .apply("Sum Total Dest Counts", Combine.globally(Sum.ofLongs()))
+                .apply("Create Dst View", View.asSingleton());
 
-        // Sample up to 5 mismatching shards for detailed diff
-        PCollection<Iterable<Integer>> sampledShards = mismatchingShards.apply("Sample 100 Mismatches", Sample.fixedSizeGlobally(100));
-        PCollectionView<Iterable<Integer>> targetShardsView = sampledShards.apply("Create Target Shards View", View.asSingleton());
+        PCollectionView<Long> mismatchCountView = mismatchingShards
+                .apply("Count Mismatches", Count.globally())
+                .apply("Create Mismatch View", View.asSingleton());
 
-        // Filter docs by mismatching shards (using side input)
-        PCollection<Document> filteredSrcDocs = srcDocsRaw.apply("Filter Src Docs By Mismatch Shards",
+        PCollectionView<Iterable<Integer>> targetShardsView = mismatchingShards
+                .apply("Sample Mismatching Shards", Sample.fixedSizeGlobally(MAX_SAMPLED_SHARDS))
+                .apply("Create Target Shards View", View.asSingleton());
+
+        PCollection<Document> filteredSrcDocs = srcDocsRaw.apply(
+                "Filter Src Docs By Mismatch Shards",
                 ParDo.of(new FilterByShardsFn(targetShardsView)).withSideInputs(targetShardsView));
 
-        PCollection<Document> filteredDstDocs = dstDocsRaw.apply("Filter Dst Docs By Mismatch Shards",
+        PCollection<Document> filteredDstDocs = dstDocsRaw.apply(
+                "Filter Dst Docs By Mismatch Shards",
                 ParDo.of(new FilterByShardsFn(targetShardsView)).withSideInputs(targetShardsView));
 
-        // Run detailed diff
         PCollection<String> diffResults = runDetailedDiff(filteredSrcDocs, filteredDstDocs);
 
-        // Generate Unified Header
-        PCollection<String> unifiedHeader = p.apply("Create Header Trigger", Create.of(1L))
-                .apply("Generate Unified Summary Header", ParDo.of(new DoFn<Long, String>() {
+        PCollectionView<List<KV<Integer, String>>> shardBreakdownView = shardBreakdown
+                .apply("Collect Shard Breakdown", View.asList());
+        PCollectionView<List<String>> diffSamplesView = diffResults
+                .apply("Sample Diff Lines", Sample.any(MAX_DIFF_LINES_IN_REPORT))
+                .apply("Collect Diff Samples", View.asList());
+
+        return p.apply("Create Report Trigger", Create.of(1L))
+                .apply("Render Ordered Report", ParDo.of(new DoFn<Long, String>() {
                     @ProcessElement
                     public void processElement(ProcessContext c) {
                         long srcTotal = c.sideInput(totalSrcCountView);
@@ -213,119 +321,591 @@ public class ParallelVerificationPipeline {
                         c.output("------------------------------------------------------------------");
                         c.output("                    COMPLETE SHARDED MANIFEST BREAKDOWN           ");
                         c.output("------------------------------------------------------------------");
-                    }
-                }).withSideInputs(totalSrcCountView, totalDstCountView, mismatchCountView));
 
-        PCollection<String> unifiedFooter = p.apply("Create Footer Trigger", Create.of(1L))
-                .apply("Generate Detailed Diff Transition Lines", ParDo.of(new DoFn<Long, String>() {
-                    @ProcessElement
-                    public void processElement(ProcessContext c) {
-                        long mismatches = c.sideInput(mismatchCountView);
+                        List<KV<Integer, String>> sortedShards = new ArrayList<>(c.sideInput(shardBreakdownView));
+                        sortedShards.sort(Comparator.comparingInt(KV::getKey));
+                        for (KV<Integer, String> entry : sortedShards) {
+                            c.output(entry.getValue());
+                        }
+
                         c.output("------------------------------------------------------------------");
                         c.output("");
 
                         if (mismatches > 0) {
                             c.output("==================================================================");
-                            c.output("              DETAILED MISMATCHING DOCUMENT SAMPLES              ");
+                            c.output("              DETAILED MISMATCHING DOCUMENT SAMPLES               ");
                             c.output("==================================================================");
-                            if (mismatches > 5) {
-                                c.output("WARNING: ONLY A SAMPLE OF MISMATCHING SHARDS IS SHOWN BELOW!");
-                                c.output("Total mismatching shards: " + mismatches + ". Only 5 were sampled for detailed diff.");
-                                c.output("==================================================================");
-                                c.output("");
+                            List<String> sortedDiffs = new ArrayList<>(c.sideInput(diffSamplesView));
+                            Collections.sort(sortedDiffs);
+                            for (String diff : sortedDiffs) {
+                                c.output(diff);
+                            }
+                            if (sortedDiffs.size() >= MAX_DIFF_LINES_IN_REPORT) {
+                                c.output(String.format("WARNING: Diff output capped at %,d lines.", MAX_DIFF_LINES_IN_REPORT));
                             }
                         }
                     }
-                }).withSideInputs(mismatchCountView));
-
-        // Merge header, shard breakdown, separator, and detailed diff results
-        PCollectionList<String> collections = PCollectionList.of(unifiedHeader)
-                .and(shardBreakdown)
-                .and(unifiedFooter)
-                .and(diffResults);
-                
-        PCollection<String> mergedResults = collections.apply("Merge Results", Flatten.pCollections());
-
-        mergedResults.apply("Write Detailed Report", TextIO.write().to(options.getReportPath()).withoutSharding());
-
-        p.run().waitUntilFinish();
+                }).withSideInputs(
+                        totalSrcCountView,
+                        totalDstCountView,
+                        mismatchCountView,
+                        shardBreakdownView,
+                        diffSamplesView));
     }
 
-    private static PCollection<Document> readFirestore(Pipeline p, String project, String dbId, String collection, String stepName, com.google.protobuf.Timestamp readTime) {
+    static PartitionQueryRequest buildPartitionQueryRequest(
+            String project, String dbId, String collection, com.google.protobuf.Timestamp readTime) {
         String parent = String.format("projects/%s/databases/%s/documents", project, dbId);
 
-        com.google.firestore.v1.StructuredQuery query = com.google.firestore.v1.StructuredQuery.newBuilder()
-                .addFrom(com.google.firestore.v1.StructuredQuery.CollectionSelector.newBuilder().setCollectionId(collection).setAllDescendants(true).build())
+        StructuredQuery.CollectionSelector.Builder selectorBuilder =
+                StructuredQuery.CollectionSelector.newBuilder()
+                        .setAllDescendants(true);
+        if (collection != null && !collection.trim().isEmpty() && !"*".equals(collection.trim())) {
+            selectorBuilder.setCollectionId(collection.trim());
+        }
+
+        StructuredQuery query = StructuredQuery.newBuilder()
+                .addFrom(selectorBuilder.build())
                 .addOrderBy(
-                        com.google.firestore.v1.StructuredQuery.Order.newBuilder()
-                                .setField(com.google.firestore.v1.StructuredQuery.FieldReference.newBuilder().setFieldPath("__name__").build())
-                                .setDirection(com.google.firestore.v1.StructuredQuery.Direction.ASCENDING)
+                        StructuredQuery.Order.newBuilder()
+                                .setField(StructuredQuery.FieldReference.newBuilder().setFieldPath("__name__").build())
+                                .setDirection(StructuredQuery.Direction.ASCENDING)
                                 .build())
                 .build();
 
-        com.google.firestore.v1.PartitionQueryRequest.Builder requestBuilder = com.google.firestore.v1.PartitionQueryRequest.newBuilder()
+        PartitionQueryRequest.Builder requestBuilder = PartitionQueryRequest.newBuilder()
                 .setParent(parent)
                 .setStructuredQuery(query)
                 .setPartitionCount(5000);
-                
+
         if (readTime != null) {
             requestBuilder.setReadTime(readTime);
         }
 
-        com.google.firestore.v1.PartitionQueryRequest request = requestBuilder.build();
+        return requestBuilder.build();
+    }
 
-        PCollection<com.google.firestore.v1.PartitionQueryRequest> requests = p.apply("Create Request " + stepName, Create.of(request));
-
-        PCollection<com.google.firestore.v1.RunQueryRequest> runQueryRequests = requests.apply("Partition " + stepName,
-                org.apache.beam.sdk.io.gcp.firestore.FirestoreIO.v1().read().partitionQuery().build());
-
-        PCollection<com.google.firestore.v1.RunQueryResponse> responses = runQueryRequests.apply("Run " + stepName,
-                org.apache.beam.sdk.io.gcp.firestore.FirestoreIO.v1().read().runQuery().build());
-
-        return responses.apply("Extract Doc " + stepName, ParDo.of(new DoFn<com.google.firestore.v1.RunQueryResponse, Document>() {
-            @ProcessElement
-            public void processElement(ProcessContext c) {
-                com.google.firestore.v1.RunQueryResponse resp = c.element();
-                if (resp.hasDocument()) {
-                    c.output(resp.getDocument());
+    /**
+     * Compares Firestore {@code __name__} resource paths using Firestore's canonical order:
+     * {@code /}-separated path segments compared lexicographically by unsigned UTF-8 bytes
+     * (so {@code a/b < a-b/c} and supplementary code points sort after BMP private-use chars).
+     */
+    static int compareResourcePaths(String pathA, String pathB) {
+        if (Objects.equals(pathA, pathB)) {
+            return 0;
+        }
+        String[] segsA = pathA.split("/", -1);
+        String[] segsB = pathB.split("/", -1);
+        int minLen = Math.min(segsA.length, segsB.length);
+        for (int i = 0; i < minLen; i++) {
+            if (!segsA[i].equals(segsB[i])) {
+                byte[] bytesA = segsA[i].getBytes(StandardCharsets.UTF_8);
+                byte[] bytesB = segsB[i].getBytes(StandardCharsets.UTF_8);
+                int cmp = compareUnsignedBytes(bytesA, bytesB);
+                if (cmp != 0) {
+                    return cmp;
                 }
             }
-        }));
+        }
+        return Integer.compare(segsA.length, segsB.length);
     }
 
-    static int getShardId(Document doc) {
-        String path = doc.getName();
-        int docIndex = path.indexOf("/documents/");
-        String relativePath = path.substring(docIndex + "/documents/".length());
-        return Math.abs(relativePath.hashCode() % 100);
+    private static int compareUnsignedBytes(byte[] a, byte[] b) {
+        int min = Math.min(a.length, b.length);
+        for (int i = 0; i < min; i++) {
+            int ua = a[i] & 0xFF;
+            int ub = b[i] & 0xFF;
+            if (ua != ub) {
+                return Integer.compare(ua, ub);
+            }
+        }
+        return Integer.compare(a.length, b.length);
     }
 
-    private static class MapByIdFn extends DoFn<Document, KV<String, Document>> {
-        @ProcessElement
-        public void processElement(ProcessContext c) {
-            Document doc = c.element();
-            String path = doc.getName();
-            int docIndex = path.indexOf("/documents/");
-            String relativePath = path.substring(docIndex + "/documents/".length());
-            c.output(KV.of(relativePath, doc));
+    private static String extractReferenceValue(Cursor cursor) {
+        for (Value v : cursor.getValuesList()) {
+            if (!v.getReferenceValue().isEmpty()) {
+                return v.getReferenceValue();
+            }
+        }
+        return "";
+    }
+
+    static final Comparator<Cursor> CURSOR_REFERENCE_VALUE_COMPARATOR =
+            (c1, c2) -> compareResourcePaths(extractReferenceValue(c1), extractReferenceValue(c2));
+
+    /**
+     * Converts a {@link PartitionQueryRequest} and the returned split {@link Cursor}s into disjoint,
+     * bounded {@link RunQueryRequest}s, preserving {@code read_time} on every partition query.
+     *
+     * <p>Firestore {@code PartitionQuery} only guarantees cursor order within a single response page;
+     * multi-page responses return separate stratified pages spanning the full keyspace. Cursors MUST
+     * be sorted globally across all pages by Firestore resource-path order and deduplicated before
+     * constructing adjacent {@code [c_{i-1}, c_i)} intervals, otherwise every page re-scans the DB.
+     */
+    static List<RunQueryRequest> buildRunQueryRequests(
+            PartitionQueryRequest partitionRequest, List<Cursor> cursors) {
+        List<RunQueryRequest> results = new ArrayList<>();
+        StructuredQuery baseQuery = partitionRequest.getStructuredQuery();
+        String parent = partitionRequest.getParent();
+        boolean hasReadTime = partitionRequest.hasReadTime();
+        com.google.protobuf.Timestamp readTime = partitionRequest.getReadTime();
+
+        List<Cursor> sortedCursors = new ArrayList<>();
+        if (cursors != null && !cursors.isEmpty()) {
+            List<Cursor> copy = new ArrayList<>(cursors);
+            copy.sort(CURSOR_REFERENCE_VALUE_COMPARATOR);
+            String prevRef = null;
+            for (Cursor cursor : copy) {
+                String ref = extractReferenceValue(cursor);
+                if (prevRef == null || !ref.equals(prevRef)) {
+                    sortedCursors.add(cursor);
+                    prevRef = ref;
+                }
+            }
+        }
+
+        if (sortedCursors.isEmpty()) {
+            RunQueryRequest.Builder req = RunQueryRequest.newBuilder()
+                    .setParent(parent)
+                    .setStructuredQuery(baseQuery);
+            if (hasReadTime) {
+                req.setReadTime(readTime);
+            }
+            results.add(req.build());
+            return results;
+        }
+
+        for (int i = 0; i <= sortedCursors.size(); i++) {
+            StructuredQuery.Builder qBuilder = baseQuery.toBuilder();
+            if (i > 0) {
+                qBuilder.setStartAt(sortedCursors.get(i - 1).toBuilder().setBefore(true).build());
+            }
+            if (i < sortedCursors.size()) {
+                qBuilder.setEndAt(sortedCursors.get(i).toBuilder().setBefore(true).build());
+            }
+            RunQueryRequest.Builder req = RunQueryRequest.newBuilder()
+                    .setParent(parent)
+                    .setStructuredQuery(qBuilder.build());
+            if (hasReadTime) {
+                req.setReadTime(readTime);
+            }
+            results.add(req.build());
+        }
+        return results;
+    }
+
+    @FunctionalInterface
+    interface Sleeper {
+        void sleep(long millis) throws InterruptedException;
+    }
+
+    interface ResponseStream extends Iterable<RunQueryResponse> {
+        void cancel();
+    }
+
+    static RunQueryRequest buildResumedRequest(RunQueryRequest baseReq, String lastDocName) {
+        if (lastDocName == null) {
+            return baseReq;
+        }
+        Cursor startAfter = Cursor.newBuilder()
+                .addValues(Value.newBuilder().setReferenceValue(lastDocName).build())
+                .setBefore(false)
+                .build();
+        return baseReq.toBuilder()
+                .setStructuredQuery(baseReq.getStructuredQuery().toBuilder().setStartAt(startAfter).build())
+                .build();
+    }
+
+    static boolean isRetryableStreamException(Throwable error) {
+        Throwable cur = error;
+        int depth = 0;
+        while (cur != null && depth++ < 20) {
+            if (cur instanceof InterruptedException) {
+                return false;
+            }
+            if (cur instanceof ApiException) {
+                StatusCode.Code code = ((ApiException) cur).getStatusCode().getCode();
+                switch (code) {
+                    case UNAVAILABLE:
+                    case DEADLINE_EXCEEDED:
+                    case RESOURCE_EXHAUSTED:
+                    case INTERNAL:
+                    case ABORTED:
+                    case UNKNOWN:
+                    case CANCELLED:
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+            if (cur instanceof StatusRuntimeException) {
+                Status.Code code = ((StatusRuntimeException) cur).getStatus().getCode();
+                switch (code) {
+                    case UNAVAILABLE:
+                    case DEADLINE_EXCEEDED:
+                    case RESOURCE_EXHAUSTED:
+                    case INTERNAL:
+                    case ABORTED:
+                    case UNKNOWN:
+                    case CANCELLED:
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+            if (cur instanceof IOException) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    private static long computeEqualJitterBackoffMs(int consecutiveFailure) {
+        int shift = Math.min(consecutiveFailure - 1, 16);
+        long exp = Math.min(MAX_RETRY_DELAY_MS, BASE_RETRY_DELAY_MS << shift);
+        long half = Math.max(1L, exp / 2L);
+        return half + ThreadLocalRandom.current().nextLong(half + 1L);
+    }
+
+    static void streamPartitionWithRetries(
+            RunQueryRequest baseReq,
+            boolean excludeShadowJournal,
+            Function<RunQueryRequest, ResponseStream> streamOpener,
+            Consumer<Document> output,
+            Sleeper sleeper) {
+        String lastDocName = null;
+        int consecutiveFailures = 0;
+        int resumptions = 0;
+
+        while (true) {
+            RunQueryRequest attemptReq = buildResumedRequest(baseReq, lastDocName);
+            String beforeDocName = lastDocName;
+            ResponseStream stream = null;
+            boolean completed = false;
+            try {
+                stream = streamOpener.apply(attemptReq);
+                for (RunQueryResponse resp : stream) {
+                    if (resp.hasDocument()) {
+                        Document doc = resp.getDocument();
+                        if (!excludeShadowJournal || !isShadowJournalDocument(doc.getName())) {
+                            output.accept(doc);
+                        }
+                        lastDocName = doc.getName();
+                    }
+                }
+                completed = true;
+                return;
+            } catch (RuntimeException e) {
+                if (!isRetryableStreamException(e)) {
+                    throw e;
+                }
+                boolean madeProgress = !Objects.equals(beforeDocName, lastDocName);
+                resumptions++;
+                long delayMs;
+                if (madeProgress) {
+                    consecutiveFailures = 0;
+                    delayMs = PROGRESS_RESUME_DELAY_MS;
+                } else {
+                    consecutiveFailures++;
+                    delayMs = computeEqualJitterBackoffMs(consecutiveFailures);
+                }
+                if (consecutiveFailures > MAX_CONSECUTIVE_STREAM_FAILURES || resumptions > MAX_STREAM_RESUMPTIONS) {
+                    throw e;
+                }
+                LOG.log(
+                        Level.WARNING,
+                        String.format(
+                                "Retrying RunQuery partition for %s (resumption=%d, consecutiveFailures=%d, madeProgress=%b, delayMs=%d): %s",
+                                baseReq.getParent(), resumptions, consecutiveFailures, madeProgress, delayMs, e.getMessage()));
+                try {
+                    sleeper.sleep(delayMs);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException("Interrupted while backing off RunQuery retry", ie);
+                }
+            } finally {
+                if (!completed && stream != null) {
+                    stream.cancel();
+                }
+            }
         }
     }
 
-    public static void hashLogicalValue(MessageDigest md, com.google.firestore.v1.Value value) {
+    static class PartitionQueryDoFn extends DoFn<PartitionQueryRequest, RunQueryRequest> {
+        private transient FirestoreClient client;
+
+        @Setup
+        public void setup() throws IOException {
+            this.client = FirestoreClient.create();
+        }
+
+        @Teardown
+        public void teardown() {
+            if (client != null) {
+                client.close();
+            }
+        }
+
+        @ProcessElement
+        public void processElement(ProcessContext c) {
+            PartitionQueryRequest req = c.element();
+            List<Cursor> cursors = fetchCursorsWithRetries(req);
+            for (RunQueryRequest runReq : buildRunQueryRequests(req, cursors)) {
+                c.output(runReq);
+            }
+        }
+
+        private List<Cursor> fetchCursorsWithRetries(PartitionQueryRequest req) {
+            int failure = 0;
+            while (true) {
+                try {
+                    List<Cursor> cursors = new ArrayList<>();
+                    for (Cursor cursor : client.partitionQuery(req).iterateAll()) {
+                        cursors.add(cursor);
+                    }
+                    return cursors;
+                } catch (RuntimeException e) {
+                    failure++;
+                    if (!isRetryableStreamException(e) || failure > MAX_CONSECUTIVE_STREAM_FAILURES) {
+                        throw e;
+                    }
+                    long delayMs = computeEqualJitterBackoffMs(failure);
+                    LOG.log(
+                            Level.WARNING,
+                            String.format(
+                                    "Retrying PartitionQuery for %s (attempt=%d, delayMs=%d): %s",
+                                    req.getParent(), failure, delayMs, e.getMessage()));
+                    try {
+                        Thread.sleep(delayMs);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException("Interrupted while backing off PartitionQuery retry", ie);
+                    }
+                }
+            }
+        }
+    }
+
+    static class RunQueryDoFn extends DoFn<RunQueryRequest, Document> {
+        private final boolean excludeShadowJournal;
+        private transient FirestoreClient client;
+
+        RunQueryDoFn(boolean excludeShadowJournal) {
+            this.excludeShadowJournal = excludeShadowJournal;
+        }
+
+        @Setup
+        public void setup() throws IOException {
+            this.client = FirestoreClient.create();
+        }
+
+        @Teardown
+        public void teardown() {
+            if (client != null) {
+                client.close();
+            }
+        }
+
+        @ProcessElement
+        public void processElement(ProcessContext c) {
+            RunQueryRequest req = c.element();
+            streamPartitionWithRetries(
+                    req,
+                    excludeShadowJournal,
+                    attemptReq -> {
+                        ServerStream<RunQueryResponse> serverStream = client.runQueryCallable().call(attemptReq);
+                        return new ResponseStream() {
+                            @Override
+                            public java.util.Iterator<RunQueryResponse> iterator() {
+                                return serverStream.iterator();
+                            }
+
+                            @Override
+                            public void cancel() {
+                                serverStream.cancel();
+                            }
+                        };
+                    },
+                    c::output,
+                    Thread::sleep);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static PCollection<Document> readFirestore(
+            Pipeline p,
+            String project,
+            String dbId,
+            String collection,
+            String stepName,
+            com.google.protobuf.Timestamp readTime) {
+        PartitionQueryRequest request = buildPartitionQueryRequest(project, dbId, collection, readTime);
+        boolean excludeShadowJournal = !"_ShadowJournal".equals(collection);
+
+        // Reshuffle breaks Dataflow fusion between PartitionQueryDoFn and RunQueryDoFn so
+        // partition scans fan out across all workers instead of serializing on a single worker.
+        return p.apply("Create Request " + stepName, Create.of(request))
+                .apply("Partition " + stepName, ParDo.of(new PartitionQueryDoFn()))
+                .apply("Reshuffle " + stepName, Reshuffle.viaRandomKey())
+                .apply("Run " + stepName, ParDo.of(new RunQueryDoFn(excludeShadowJournal)));
+    }
+
+    private static int findRelativeDocumentPathStart(String path) {
+        if (path == null || !path.startsWith("projects/")) {
+            throw new IllegalArgumentException("Invalid document path: " + path);
+        }
+        int slashAfterProject = path.indexOf('/', "projects/".length());
+        if (slashAfterProject < 0 || !path.startsWith("/databases/", slashAfterProject)) {
+            throw new IllegalArgumentException("Invalid document path: " + path);
+        }
+        int dbStart = slashAfterProject + "/databases/".length();
+        int slashAfterDb = path.indexOf('/', dbStart);
+        if (slashAfterDb < 0 || !path.startsWith("/documents/", slashAfterDb)) {
+            throw new IllegalArgumentException("Invalid document path: " + path);
+        }
+        return slashAfterDb + "/documents/".length();
+    }
+
+    static String extractRelativeDocumentPath(String path) {
+        return path.substring(findRelativeDocumentPathStart(path));
+    }
+
+    static String extractDocumentsPrefixOrNull(String path) {
+        if (path == null || path.isEmpty()) {
+            return null;
+        }
+        try {
+            return path.substring(0, findRelativeDocumentPathStart(path));
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    static boolean isShadowJournalDocument(String docName) {
+        if (docName == null || !docName.startsWith("projects/")) {
+            return false;
+        }
+        try {
+            String rel = extractRelativeDocumentPath(docName);
+            return rel.equals("_ShadowJournal") || rel.startsWith("_ShadowJournal/");
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    static String normalizeReferenceValue(String ref, String ownDocsPrefix) {
+        if (ownDocsPrefix != null && ref.startsWith(ownDocsPrefix)) {
+            return SELF_DB_REF_PREFIX + ref.substring(ownDocsPrefix.length());
+        }
+        return ref;
+    }
+
+    static Value normalizeValueForComparison(Value value, String ownDocsPrefix) {
+        if (ownDocsPrefix == null) {
+            return value;
+        }
+        switch (value.getValueTypeCase()) {
+            case REFERENCE_VALUE: {
+                String ref = value.getReferenceValue();
+                if (ref.startsWith(ownDocsPrefix)) {
+                    return Value.newBuilder()
+                            .setReferenceValue(SELF_DB_REF_PREFIX + ref.substring(ownDocsPrefix.length()))
+                            .build();
+                }
+                return value;
+            }
+            case MAP_VALUE: {
+                com.google.firestore.v1.MapValue mapValue = value.getMapValue();
+                com.google.firestore.v1.MapValue.Builder mapBuilder = null;
+                for (Map.Entry<String, Value> entry : mapValue.getFieldsMap().entrySet()) {
+                    Value original = entry.getValue();
+                    Value normalized = normalizeValueForComparison(original, ownDocsPrefix);
+                    if (normalized != original) {
+                        if (mapBuilder == null) {
+                            mapBuilder = mapValue.toBuilder();
+                        }
+                        mapBuilder.putFields(entry.getKey(), normalized);
+                    }
+                }
+                return mapBuilder == null
+                        ? value
+                        : Value.newBuilder().setMapValue(mapBuilder.build()).build();
+            }
+            case ARRAY_VALUE: {
+                com.google.firestore.v1.ArrayValue arrayValue = value.getArrayValue();
+                com.google.firestore.v1.ArrayValue.Builder arrayBuilder = null;
+                for (int i = 0; i < arrayValue.getValuesCount(); i++) {
+                    Value original = arrayValue.getValues(i);
+                    Value normalized = normalizeValueForComparison(original, ownDocsPrefix);
+                    if (normalized != original) {
+                        if (arrayBuilder == null) {
+                            arrayBuilder = arrayValue.toBuilder();
+                        }
+                        arrayBuilder.setValues(i, normalized);
+                    }
+                }
+                return arrayBuilder == null
+                        ? value
+                        : Value.newBuilder().setArrayValue(arrayBuilder.build()).build();
+            }
+            default:
+                return value;
+        }
+    }
+
+    static Map<String, Value> normalizeFieldsForComparison(Document doc) {
+        String ownDocsPrefix = extractDocumentsPrefixOrNull(doc.getName());
+        if (ownDocsPrefix == null) {
+            return doc.getFieldsMap();
+        }
+        Map<String, Value> normalized = new HashMap<>();
+        for (Map.Entry<String, Value> entry : doc.getFieldsMap().entrySet()) {
+            normalized.put(entry.getKey(), normalizeValueForComparison(entry.getValue(), ownDocsPrefix));
+        }
+        return normalized;
+    }
+
+    static int getShardId(Document doc) {
+        String relativePath = extractRelativeDocumentPath(doc.getName());
+        return Math.floorMod(relativePath.hashCode(), NUM_SHARDS);
+    }
+
+    private static void updateInt(MessageDigest md, int value) {
+        md.update(ByteBuffer.allocate(4).putInt(value).array());
+    }
+
+    private static void updateLong(MessageDigest md, long value) {
+        md.update(ByteBuffer.allocate(8).putLong(value).array());
+    }
+
+    private static void updateLengthPrefixedBytes(MessageDigest md, byte[] bytes) {
+        updateInt(md, bytes.length);
+        md.update(bytes);
+    }
+
+    private static void updateLengthPrefixedString(MessageDigest md, String str) {
+        updateLengthPrefixedBytes(md, str.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public static void hashLogicalValue(MessageDigest md, Value value) {
+        hashLogicalValue(md, value, null);
+    }
+
+    static void hashLogicalValue(MessageDigest md, Value value, String ownDocsPrefix) {
         switch (value.getValueTypeCase()) {
             case STRING_VALUE:
                 md.update((byte) 1);
-                md.update(value.getStringValue().getBytes());
+                updateLengthPrefixedString(md, value.getStringValue());
                 break;
             case INTEGER_VALUE:
                 md.update((byte) 2);
-                long iv = value.getIntegerValue();
-                md.update(java.nio.ByteBuffer.allocate(8).putLong(iv).array());
+                updateLong(md, value.getIntegerValue());
                 break;
             case DOUBLE_VALUE:
                 md.update((byte) 3);
-                double dv = value.getDoubleValue();
-                md.update(java.nio.ByteBuffer.allocate(8).putDouble(dv).array());
+                updateLong(md, Double.doubleToLongBits(value.getDoubleValue()));
                 break;
             case BOOLEAN_VALUE:
                 md.update((byte) 4);
@@ -333,38 +913,41 @@ public class ParallelVerificationPipeline {
                 break;
             case TIMESTAMP_VALUE:
                 md.update((byte) 5);
-                md.update(java.nio.ByteBuffer.allocate(8).putLong(value.getTimestampValue().getSeconds()).array());
-                md.update(java.nio.ByteBuffer.allocate(4).putInt(value.getTimestampValue().getNanos()).array());
+                updateLong(md, value.getTimestampValue().getSeconds());
+                updateInt(md, value.getTimestampValue().getNanos());
                 break;
             case NULL_VALUE:
                 md.update((byte) 6);
                 break;
             case REFERENCE_VALUE:
                 md.update((byte) 7);
-                md.update(value.getReferenceValue().getBytes());
+                updateLengthPrefixedString(md, normalizeReferenceValue(value.getReferenceValue(), ownDocsPrefix));
                 break;
             case GEO_POINT_VALUE:
                 md.update((byte) 8);
-                md.update(java.nio.ByteBuffer.allocate(8).putDouble(value.getGeoPointValue().getLatitude()).array());
-                md.update(java.nio.ByteBuffer.allocate(8).putDouble(value.getGeoPointValue().getLongitude()).array());
+                updateLong(md, Double.doubleToLongBits(value.getGeoPointValue().getLatitude()));
+                updateLong(md, Double.doubleToLongBits(value.getGeoPointValue().getLongitude()));
                 break;
             case ARRAY_VALUE:
                 md.update((byte) 9);
-                for (com.google.firestore.v1.Value v : value.getArrayValue().getValuesList()) {
-                    hashLogicalValue(md, v);
+                List<Value> values = value.getArrayValue().getValuesList();
+                updateInt(md, values.size());
+                for (Value v : values) {
+                    hashLogicalValue(md, v, ownDocsPrefix);
                 }
                 break;
             case MAP_VALUE:
                 md.update((byte) 10);
-                java.util.TreeMap<String, com.google.firestore.v1.Value> sortedMap = new java.util.TreeMap<>(value.getMapValue().getFieldsMap());
-                for (java.util.Map.Entry<String, com.google.firestore.v1.Value> entry : sortedMap.entrySet()) {
-                    md.update(entry.getKey().getBytes());
-                    hashLogicalValue(md, entry.getValue());
+                TreeMap<String, Value> sortedMap = new TreeMap<>(value.getMapValue().getFieldsMap());
+                updateInt(md, sortedMap.size());
+                for (Map.Entry<String, Value> entry : sortedMap.entrySet()) {
+                    updateLengthPrefixedString(md, entry.getKey());
+                    hashLogicalValue(md, entry.getValue(), ownDocsPrefix);
                 }
                 break;
             case BYTES_VALUE:
                 md.update((byte) 11);
-                md.update(value.getBytesValue().toByteArray());
+                updateLengthPrefixedBytes(md, value.getBytesValue().toByteArray());
                 break;
             case VALUETYPE_NOT_SET:
                 md.update((byte) 0);
@@ -375,17 +958,23 @@ public class ParallelVerificationPipeline {
     public static BigInteger hashContent(Document doc) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
-            TreeMap<String, com.google.firestore.v1.Value> sortedFields = new TreeMap<>(doc.getFieldsMap());
-            
-            for (java.util.Map.Entry<String, com.google.firestore.v1.Value> entry : sortedFields.entrySet()) {
-                md.update(entry.getKey().getBytes());
-                hashLogicalValue(md, entry.getValue());
+            String ownDocsPrefix = extractDocumentsPrefixOrNull(doc.getName());
+            if (ownDocsPrefix != null) {
+                updateLengthPrefixedString(md, extractRelativeDocumentPath(doc.getName()));
+            } else {
+                updateLengthPrefixedString(md, doc.getName());
             }
-            
-            byte[] bytes = md.digest();
-            return new BigInteger(1, bytes);
-        } catch (Exception e) {
-            return BigInteger.ZERO;
+
+            TreeMap<String, Value> sortedFields = new TreeMap<>(doc.getFieldsMap());
+            updateInt(md, sortedFields.size());
+            for (Map.Entry<String, Value> entry : sortedFields.entrySet()) {
+                updateLengthPrefixedString(md, entry.getKey());
+                hashLogicalValue(md, entry.getValue(), ownDocsPrefix);
+            }
+
+            return new BigInteger(1, md.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 algorithm unavailable", e);
         }
     }
 
@@ -394,15 +983,15 @@ public class ParallelVerificationPipeline {
         public void processElement(ProcessContext c) {
             Document doc = c.element();
             int shardId = getShardId(doc);
-            
             BigInteger hash = hashContent(doc);
             c.output(KV.of(shardId, KV.of(1L, hash)));
         }
     }
 
-    public static class DocInfo implements java.io.Serializable {
+    public static class DocInfo implements Serializable {
         public String hash;
         public Document doc;
+
         public DocInfo(String hash, Document doc) {
             this.hash = hash;
             this.doc = doc;
@@ -413,9 +1002,7 @@ public class ParallelVerificationPipeline {
         @ProcessElement
         public void processElement(ProcessContext c) {
             Document doc = c.element();
-            String path = doc.getName();
-            int docIndex = path.indexOf("/documents/");
-            String relativePath = path.substring(docIndex + "/documents/".length());
+            String relativePath = extractRelativeDocumentPath(doc.getName());
             String hash = hashContent(doc).toString(16);
             c.output(KV.of(relativePath, new DocInfo(hash, doc)));
         }
@@ -436,15 +1023,11 @@ public class ParallelVerificationPipeline {
                 return;
             }
             int shardId = getShardId(doc);
-            boolean match = false;
             for (int s : targetShards) {
                 if (s == shardId) {
-                    match = true;
-                    break;
+                    c.output(doc);
+                    return;
                 }
-            }
-            if (match) {
-                c.output(doc);
             }
         }
     }
@@ -475,7 +1058,7 @@ public class ParallelVerificationPipeline {
                 } else if (src != null && dst == null) {
                     c.output("MISSING: " + path + " | SrcHash=" + src.hash);
                 } else if (src != null && dst != null) {
-                    if (!src.doc.getFieldsMap().equals(dst.doc.getFieldsMap())) {
+                    if (!normalizeFieldsForComparison(src.doc).equals(normalizeFieldsForComparison(dst.doc))) {
                         c.output("MISMATCH: " + path + " | Fields differ");
                     }
                 }
@@ -483,7 +1066,7 @@ public class ParallelVerificationPipeline {
         }));
     }
 
-    public static class ShardMetrics implements java.io.Serializable {
+    public static class ShardMetrics implements Serializable {
         public long count;
         public String hash;
 
@@ -493,8 +1076,7 @@ public class ParallelVerificationPipeline {
         }
     }
 
-    private static class ShardMetricsCombineFn extends Combine.CombineFn<KV<Long, BigInteger>, ShardMetricsAccum, ShardMetrics> {
-
+    static class ShardMetricsCombineFn extends Combine.CombineFn<KV<Long, BigInteger>, ShardMetricsAccum, ShardMetrics> {
         @Override
         public ShardMetricsAccum createAccumulator() {
             return new ShardMetricsAccum();
@@ -503,7 +1085,7 @@ public class ParallelVerificationPipeline {
         @Override
         public ShardMetricsAccum addInput(ShardMetricsAccum accum, KV<Long, BigInteger> input) {
             accum.count += input.getKey();
-            accum.hash = accum.hash.xor(input.getValue());
+            accum.hash = accum.hash.add(input.getValue()).mod(MOD_2_256);
             return accum;
         }
 
@@ -512,7 +1094,7 @@ public class ParallelVerificationPipeline {
             ShardMetricsAccum merged = new ShardMetricsAccum();
             for (ShardMetricsAccum accum : accums) {
                 merged.count += accum.count;
-                merged.hash = merged.hash.xor(accum.hash);
+                merged.hash = merged.hash.add(accum.hash).mod(MOD_2_256);
             }
             return merged;
         }
@@ -523,7 +1105,7 @@ public class ParallelVerificationPipeline {
         }
     }
 
-    public static class ShardMetricsAccum implements java.io.Serializable {
+    public static class ShardMetricsAccum implements Serializable {
         public long count = 0;
         public BigInteger hash = BigInteger.ZERO;
     }

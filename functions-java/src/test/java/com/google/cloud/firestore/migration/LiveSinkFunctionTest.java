@@ -16,11 +16,26 @@
 
 package com.google.cloud.firestore.migration;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
 import com.google.cloud.Timestamp;
-import com.google.cloud.firestore.Firestore;
+import com.google.cloud.firestore.v1.FirestoreClient;
 import com.google.events.cloud.firestore.v1.DocumentEventData;
+import com.google.firestore.v1.Document;
+import com.google.firestore.v1.GetDocumentRequest;
+import com.google.firestore.v1.Value;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.CloudEventData;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -28,121 +43,192 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnitRunner;
 
-import java.time.Instant;
-import java.time.OffsetDateTime;
-import java.time.ZoneOffset;
-
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotNull;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-
 @RunWith(MockitoJUnitRunner.class)
 public class LiveSinkFunctionTest {
 
-    @Mock
-    private FirestoreSink sink;
+  @Mock private FirestoreSink sink;
+  @Mock private FirestoreClient sourceClient;
+  @Mock private CloudEvent cloudEvent;
+  @Mock private CloudEventData cloudEventData;
+  @Mock private MigrationMetrics metrics;
 
-    @Mock
-    private CloudEvent cloudEvent;
+  private LiveSinkFunction function;
 
-    @Mock
-    private CloudEventData cloudEventData;
+  @Before
+  public void setUp() {
+    function = new LiveSinkFunction(sink, sourceClient, metrics, Instant.MIN.toString());
+  }
 
-    private LiveSinkFunction function;
+  @Test
+  public void testAcceptValidEvent() throws Exception {
+    com.google.events.cloud.firestore.v1.Document eventsDoc =
+        com.google.events.cloud.firestore.v1.Document.newBuilder()
+            .setName("projects/test-project/databases/(default)/documents/test_data/doc1")
+            .build();
 
-    @Before
-    public void setUp() {
-        function = new LiveSinkFunction(sink);
-    }
+    DocumentEventData eventData = DocumentEventData.newBuilder().setValue(eventsDoc).build();
 
-    @Test
-    public void testAcceptValidEvent() throws Exception {
-        // Build a mock com.google.events.cloud.firestore.v1.Document
-        com.google.events.cloud.firestore.v1.Document eventsDoc = com.google.events.cloud.firestore.v1.Document.newBuilder()
-                .setName("projects/test-project/databases/(default)/documents/test_data/doc1")
-                .build();
+    OffsetDateTime eventTime = OffsetDateTime.ofInstant(Instant.ofEpochSecond(1000), ZoneOffset.UTC);
+    when(cloudEvent.getTime()).thenReturn(eventTime);
+    when(cloudEvent.getType()).thenReturn("google.cloud.firestore.document.v1.written");
+    when(cloudEvent.getData()).thenReturn(cloudEventData);
+    when(cloudEventData.toBytes()).thenReturn(eventData.toByteArray());
 
-        // Wrap it in DocumentEventData
-        DocumentEventData eventData = DocumentEventData.newBuilder()
-                .setValue(eventsDoc)
-                .build();
+    function.accept(cloudEvent);
 
-        // Setup the mocked CloudEvent with commit time of 1000s
-        OffsetDateTime eventTime = OffsetDateTime.ofInstant(Instant.ofEpochSecond(1000), ZoneOffset.UTC);
-        when(cloudEvent.getTime()).thenReturn(eventTime);
-        when(cloudEvent.getType()).thenReturn("google.cloud.firestore.document.v1.written");
-        when(cloudEvent.getData()).thenReturn(cloudEventData);
-        when(cloudEventData.toBytes()).thenReturn(eventData.toByteArray());
-
-        // Execute
-        function.accept(cloudEvent);
-
-        // Verify the extracted document was passed to FirestoreSink with exact commitTime
-        verify(sink).process(
+    verify(sink)
+        .process(
             eq("projects/test-project/databases/(default)/documents/test_data/doc1"),
             eq(Timestamp.ofTimeSecondsAndNanos(1000, 0)),
-            any(com.google.firestore.v1.Document.class)
-        );
-    }
+            any(Document.class));
+  }
 
-    @Test
-    public void testAcceptDeleteEvent() throws Exception {
-        com.google.events.cloud.firestore.v1.Document oldDoc = com.google.events.cloud.firestore.v1.Document.newBuilder()
-                .setName("projects/test-project/databases/(default)/documents/test_data/doc1")
-                .build();
+  @Test
+  public void testAcceptDeleteEvent() throws Exception {
+    com.google.events.cloud.firestore.v1.Document oldDoc =
+        com.google.events.cloud.firestore.v1.Document.newBuilder()
+            .setName("projects/test-project/databases/(default)/documents/test_data/doc1")
+            .build();
 
-        DocumentEventData eventData = DocumentEventData.newBuilder()
-                .setOldValue(oldDoc)
-                .build();
+    DocumentEventData eventData = DocumentEventData.newBuilder().setOldValue(oldDoc).build();
 
-        // Setup the mocked CloudEvent with commit time of 2000s, 500ns
-        OffsetDateTime eventTime = OffsetDateTime.ofInstant(Instant.ofEpochSecond(2000, 500), ZoneOffset.UTC);
-        when(cloudEvent.getTime()).thenReturn(eventTime);
-        when(cloudEvent.getType()).thenReturn("google.cloud.firestore.document.v1.deleted");
-        when(cloudEvent.getData()).thenReturn(cloudEventData);
-        when(cloudEventData.toBytes()).thenReturn(eventData.toByteArray());
+    OffsetDateTime eventTime =
+        OffsetDateTime.ofInstant(Instant.ofEpochSecond(2000, 500), ZoneOffset.UTC);
+    when(cloudEvent.getTime()).thenReturn(eventTime);
+    when(cloudEvent.getType()).thenReturn("google.cloud.firestore.document.v1.deleted");
+    when(cloudEvent.getData()).thenReturn(cloudEventData);
+    when(cloudEventData.toBytes()).thenReturn(eventData.toByteArray());
 
-        // Execute
-        function.accept(cloudEvent);
+    function.accept(cloudEvent);
 
-        // Verify the deletion was passed to FirestoreSink with exact commitTime (no +1 nano needed!)
-        Timestamp expectedDeleteTime = Timestamp.ofTimeSecondsAndNanos(2000, 500);
-        verify(sink).process(
+    Timestamp expectedDeleteTime = Timestamp.ofTimeSecondsAndNanos(2000, 500);
+    verify(sink)
+        .process(
             eq("projects/test-project/databases/(default)/documents/test_data/doc1"),
             eq(expectedDeleteTime),
-            org.mockito.ArgumentMatchers.isNull()
-        );
+            org.mockito.ArgumentMatchers.isNull());
+  }
+
+  @Test
+  public void testAcceptHoldSyncStart_discardsAsNoopTimeDelay() throws Exception {
+    LiveSinkFunction customFunction = new LiveSinkFunction(sink, metrics, "HOLD");
+    OffsetDateTime eventTime = OffsetDateTime.ofInstant(Instant.ofEpochSecond(1000), ZoneOffset.UTC);
+    when(cloudEvent.getTime()).thenReturn(eventTime);
+    when(cloudEvent.getType()).thenReturn("google.cloud.firestore.document.v1.written");
+
+    customFunction.accept(cloudEvent);
+
+    verify(metrics).recordOperation(MigrationMetrics.Operation.NOOP_TIMEDELAY);
+    verifyNoInteractions(sink);
+  }
+
+  @Test
+  public void testAcceptUnsetSyncStart_failsClosed() throws Exception {
+    LiveSinkFunction customFunction = new LiveSinkFunction(sink, metrics, null);
+    OffsetDateTime eventTime = OffsetDateTime.ofInstant(Instant.ofEpochSecond(1000), ZoneOffset.UTC);
+    when(cloudEvent.getTime()).thenReturn(eventTime);
+    when(cloudEvent.getType()).thenReturn("google.cloud.firestore.document.v1.written");
+
+    try {
+      customFunction.accept(cloudEvent);
+      fail("Expected IllegalStateException when SYNC_START is unset");
+    } catch (IllegalStateException expected) {
+      assertTrue(expected.getMessage().contains("SYNC_START"));
     }
+    verifyNoInteractions(sink);
+    verifyNoInteractions(metrics);
+  }
 
-    @Mock
-    private MigrationMetrics metrics;
+  @Test
+  public void testAcceptBeforeSyncStart() throws Exception {
+    LiveSinkFunction customFunction =
+        new LiveSinkFunction(sink, metrics, "2026-05-29T20:45:00Z");
+    OffsetDateTime eventTime = OffsetDateTime.parse("2026-05-29T20:40:00Z");
+    when(cloudEvent.getTime()).thenReturn(eventTime);
+    when(cloudEvent.getType()).thenReturn("google.cloud.firestore.document.v1.written");
 
-    @Test
-    public void testAcceptUnsetSyncStart() throws Exception {
-        LiveSinkFunction customFunction = new LiveSinkFunction(sink, metrics, null);
-        OffsetDateTime eventTime = OffsetDateTime.ofInstant(Instant.ofEpochSecond(1000), ZoneOffset.UTC);
-        when(cloudEvent.getTime()).thenReturn(eventTime);
-        when(cloudEvent.getType()).thenReturn("google.cloud.firestore.document.v1.written");
+    customFunction.accept(cloudEvent);
 
-        customFunction.accept(cloudEvent);
+    verify(metrics).recordOperation(MigrationMetrics.Operation.NOOP_TIMEDELAY);
+    verifyNoInteractions(sink);
+  }
 
-        verify(metrics).recordOperation(MigrationMetrics.Operation.NOOP_TIMEDELAY);
-        org.mockito.Mockito.verifyNoInteractions(sink);
-    }
+  @Test
+  public void testAcceptFieldsDropped_hydratesSnapshotFromSourceAtCommitTime() throws Exception {
+    String docName = "projects/src-proj/databases/src-db/documents/large_col/huge_doc";
+    com.google.events.cloud.firestore.v1.Document droppedEventDoc =
+        com.google.events.cloud.firestore.v1.Document.newBuilder()
+            .setName(docName)
+            .putFields(
+                "__fields_dropped__",
+                com.google.events.cloud.firestore.v1.Value.newBuilder().setBooleanValue(true).build())
+            .build();
 
-    @Test
-    public void testAcceptBeforeSyncStart() throws Exception {
-        LiveSinkFunction customFunction = new LiveSinkFunction(sink, metrics, "2026-05-29T20:45:00Z");
-        OffsetDateTime eventTime = OffsetDateTime.parse("2026-05-29T20:40:00Z");
-        when(cloudEvent.getTime()).thenReturn(eventTime);
-        when(cloudEvent.getType()).thenReturn("google.cloud.firestore.document.v1.written");
+    DocumentEventData eventData = DocumentEventData.newBuilder().setValue(droppedEventDoc).build();
 
-        customFunction.accept(cloudEvent);
+    OffsetDateTime eventTime =
+        OffsetDateTime.ofInstant(Instant.ofEpochSecond(5000L, 123_456_000), ZoneOffset.UTC);
+    when(cloudEvent.getTime()).thenReturn(eventTime);
+    when(cloudEvent.getType()).thenReturn("google.cloud.firestore.document.v1.written");
+    when(cloudEvent.getData()).thenReturn(cloudEventData);
+    when(cloudEventData.toBytes()).thenReturn(eventData.toByteArray());
 
-        verify(metrics).recordOperation(MigrationMetrics.Operation.NOOP_TIMEDELAY);
-        org.mockito.Mockito.verifyNoInteractions(sink);
-    }
+    Document hydratedDoc =
+        Document.newBuilder()
+            .setName(docName)
+            .putFields("payload", Value.newBuilder().setStringValue("full-hydrated-body").build())
+            .build();
+    when(sourceClient.getDocument(any(GetDocumentRequest.class))).thenReturn(hydratedDoc);
+
+    function.accept(cloudEvent);
+
+    ArgumentCaptor<GetDocumentRequest> getCaptor =
+        ArgumentCaptor.forClass(GetDocumentRequest.class);
+    verify(sourceClient).getDocument(getCaptor.capture());
+
+    GetDocumentRequest req = getCaptor.getValue();
+    assertEquals(docName, req.getName());
+    assertTrue("Must perform snapshot read at exact commit_time", req.hasReadTime());
+    assertEquals(5000L, req.getReadTime().getSeconds());
+    assertEquals(123_456_000, req.getReadTime().getNanos());
+
+    verify(sink)
+        .process(
+            eq(docName),
+            eq(Timestamp.ofTimeSecondsAndNanos(5000L, 123_456_000)),
+            eq(hydratedDoc));
+  }
+
+  @Test
+  public void testAcceptRootShadowJournalEvent_isSkippedWhileSubcollectionShadowJournalIsProcessed()
+      throws Exception {
+    com.google.events.cloud.firestore.v1.Document rootJournal =
+        com.google.events.cloud.firestore.v1.Document.newBuilder()
+            .setName("projects/test-project/databases/(default)/documents/_ShadowJournal/abc123")
+            .build();
+    DocumentEventData rootEvent = DocumentEventData.newBuilder().setValue(rootJournal).build();
+
+    OffsetDateTime eventTime = OffsetDateTime.ofInstant(Instant.ofEpochSecond(1000), ZoneOffset.UTC);
+    when(cloudEvent.getTime()).thenReturn(eventTime);
+    when(cloudEvent.getType()).thenReturn("google.cloud.firestore.document.v1.written");
+    when(cloudEvent.getData()).thenReturn(cloudEventData);
+    when(cloudEventData.toBytes()).thenReturn(rootEvent.toByteArray());
+
+    function.accept(cloudEvent);
+    verifyNoInteractions(sink);
+
+    com.google.events.cloud.firestore.v1.Document nestedJournal =
+        com.google.events.cloud.firestore.v1.Document.newBuilder()
+            .setName("projects/test-project/databases/(default)/documents/users/u1/_ShadowJournal/doc1")
+            .build();
+    DocumentEventData nestedEvent = DocumentEventData.newBuilder().setValue(nestedJournal).build();
+    when(cloudEventData.toBytes()).thenReturn(nestedEvent.toByteArray());
+
+    function.accept(cloudEvent);
+    verify(sink)
+        .process(
+            eq("projects/test-project/databases/(default)/documents/users/u1/_ShadowJournal/doc1"),
+            eq(Timestamp.ofTimeSecondsAndNanos(1000, 0)),
+            any(Document.class));
+  }
 }

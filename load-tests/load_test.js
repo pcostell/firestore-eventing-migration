@@ -15,82 +15,73 @@
  */
 
 import http from 'k6/http';
-import { check, sleep } from 'k6';
+import { sleep } from 'k6';
 import execution from 'k6/execution';
 
 const taskIndex = parseInt(__ENV.CLOUD_RUN_TASK_INDEX || '0', 10);
-const taskCount = parseInt(__ENV.CLOUD_RUN_TASK_COUNT || '1', 10);
+const taskCount = Math.max(1, parseInt(__ENV.CLOUD_RUN_TASK_COUNT || '1', 10));
 const dryRun = __ENV.DRY_RUN === 'true';
 const mode = __ENV.MODE || 'run'; // 'setup' or 'run'
 
+const BATCH_SIZE = 100;
 const TOTAL_DOCS = dryRun ? 10000 : 100000000;
-const DOCS_PER_TASK = TOTAL_DOCS / taskCount;
+const DOCS_PER_TASK = Math.ceil(TOTAL_DOCS / taskCount);
 
-const qpsPerTask = parseInt(__ENV.QPS_PER_TASK || (dryRun ? '100' : '500'), 10);
-const durationSeconds = mode === 'setup' ? (DOCS_PER_TASK / qpsPerTask) : 604800; // 7 days for run
+const qpsPerTask = Math.max(1, parseInt(__ENV.QPS_PER_TASK || (dryRun ? '100' : '250'), 10));
+const batchesPerMinute = Math.max(1, Math.round((qpsPerTask * 60) / BATCH_SIZE));
+const durationSeconds = mode === 'setup'
+    ? Math.max(60, Math.ceil((DOCS_PER_TASK / qpsPerTask) * 2))
+    : 604800; // 7 days for run
 
-const ratePerMinute = Math.round((qpsPerTask * 60) / 100);
 let scenario = {};
 
 if (mode === 'setup') {
-    // Flat 10K QPS total across 40 tasks for the Data Loader (250 QPS/task = 15,000 rate/min per task)
-    const loaderRate = Math.round((250 * 60) / 100);
     scenario = {
         executor: 'constant-arrival-rate',
-        rate: loaderRate,
+        rate: batchesPerMinute,
         timeUnit: '1m',
         duration: `${durationSeconds}s`,
         preAllocatedVUs: 150,
         maxVUs: 1000,
     };
 } else {
-    // Ramping background live traffic to prevent minute-1 database throttling:
-    // Starting at 2K QPS total across 40 tasks (50 QPS/task = 3,000 rate/min per task)
-    // Stage 1 (0-5 min)  : Stay at 2K QPS (50 QPS/task)
-    // Stage 2 (5-10 min) : Ramp to 4K QPS (100 QPS/task)
-    // Stage 3 (10-15 min): Ramp to 8K QPS (200 QPS/task)
-    // Stage 4 (15+ min)  : Stay at static 10K QPS (250 QPS/task) target
-    const rate50 = Math.round((50 * 60) / 100);
-    const rate100 = Math.round((100 * 60) / 100);
-    const rate200 = Math.round((200 * 60) / 100);
-    const rate250 = Math.round((250 * 60) / 100);
+    // Ramp proportionally from 20% -> 40% -> 80% -> 100% of configured qpsPerTask.
+    const rate20 = Math.max(1, Math.round(batchesPerMinute * 0.2));
+    const rate40 = Math.max(1, Math.round(batchesPerMinute * 0.4));
+    const rate80 = Math.max(1, Math.round(batchesPerMinute * 0.8));
 
     scenario = {
         executor: 'ramping-arrival-rate',
-        startRate: rate50, 
+        startRate: rate20,
         timeUnit: '1m',
         preAllocatedVUs: 50,
         maxVUs: 500,
         stages: [
-            { target: rate50, duration: '300s' },   // 5 mins at 2K QPS
-            { target: rate100, duration: '300s' },  // Ramp to 4K QPS in 5 mins
-            { target: rate200, duration: '300s' },  // Ramp to 8K QPS in 5 mins
-            { target: rate250, duration: '300s' },  // Ramp to static 10K QPS in 5 mins
-            { target: rate250, duration: `${durationSeconds}s` } // Stay at 10K QPS until completed
+            { target: rate20, duration: '300s' },
+            { target: rate40, duration: '300s' },
+            { target: rate80, duration: '300s' },
+            { target: batchesPerMinute, duration: '300s' },
+            { target: batchesPerMinute, duration: `${durationSeconds}s` },
         ],
     };
 }
 
 export const options = {
     scenarios: {
-        load_test_scenario: scenario
+        load_test_scenario: scenario,
     },
     discardResponseBodies: true,
 };
 
 export function setup() {
     if (!__ENV.TARGET_URL) {
-        throw new Error("TARGET_URL environment variable is required.");
+        throw new Error('TARGET_URL environment variable is required.');
     }
     return {};
 }
 
 const setupStart = taskIndex * DOCS_PER_TASK;
-const setupEnd = (taskIndex + 1) * DOCS_PER_TASK - 1;
-
-const insertStart = 100000000 + (taskIndex * 100000000);
-let localInsertCounter = 0;
-
+const insertBase = 100000000 + (taskIndex * 100000000);
 const PRIME = 999983; // Coprime to 1M and 1k
 
 let cachedToken = '';
@@ -98,27 +89,25 @@ let tokenFetchTime = 0;
 
 function getAuthToken() {
     const jitter = Math.floor(Math.random() * 300000); // 5 min jitter
-    // Refresh after 30 minutes (1800000 ms) instead of 50 minutes
     if (cachedToken && (Date.now() - tokenFetchTime < 1800000 - jitter)) {
         return cachedToken;
     }
     const targetUrl = __ENV.TARGET_URL;
     for (let i = 0; i < 3; i++) {
         try {
-            console.log('Attempting to fetch identity token from metadata server...');
-            const res = http.get('http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?audience=' + targetUrl, {
-                headers: { 'Metadata-Flavor': 'Google' },
-                responseType: 'text', // Fixes the null body issue
-            });
-            console.log(`Metadata server response status: ${res.status}`);
+            const res = http.get(
+                'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?audience=' + targetUrl,
+                {
+                    headers: { 'Metadata-Flavor': 'Google' },
+                    responseType: 'text',
+                }
+            );
             if (res.status === 200 && res.body) {
-                console.log('Successfully acquired identity token. Length: ' + res.body.length + ', Prefix: ' + res.body.substring(0, 10));
                 cachedToken = res.body.trim();
                 tokenFetchTime = Date.now();
                 return cachedToken;
-            } else {
-                console.log(`Failed to acquire token. Status: ${res.status}, Body: ${res.body}`);
             }
+            console.log(`Failed to acquire identity token. Status: ${res.status}`);
             sleep(Math.pow(2, i));
         } catch (e) {
             console.log('Metadata server error: ' + e.message);
@@ -126,39 +115,37 @@ function getAuthToken() {
         }
     }
     if (cachedToken) {
-        console.log('Warning: Failed to refresh token, using cached (potentially expired) token.');
+        console.log('Warning: Failed to refresh token, using cached token.');
     }
     return cachedToken;
 }
 
-let currentIdx = 0;
-
 export default function () {
     const baseUrl = __ENV.TARGET_URL;
     if (!baseUrl) {
-        throw new Error("TARGET_URL environment variable is required.");
+        throw new Error('TARGET_URL environment variable is required.');
     }
 
-    const headers = { 'Content-Type': 'text/plain' }; // Changed to text/plain for line-separated body
+    const headers = { 'Content-Type': 'text/plain' };
     const token = getAuthToken();
     if (token) {
         headers['Authorization'] = 'Bearer ' + token;
     }
 
     let body = '';
-    const batchSize = 100;
+    const iter = execution.scenario.iterationInTest;
 
     if (mode === 'setup') {
-        // Stop if we have successfully completed all our assigned docs
-        if (currentIdx >= DOCS_PER_TASK) {
-            console.log(`Task index ${taskIndex} successfully completed all ${DOCS_PER_TASK} inserts. Aborting task.`);
+        // Assign strictly disjoint index ranges across all VUs using iterationInTest.
+        const batchStart = iter * BATCH_SIZE;
+        if (batchStart >= DOCS_PER_TASK) {
+            console.log(`Task index ${taskIndex} assigned all ${DOCS_PER_TASK} docs. Aborting task.`);
             execution.test.abort(`Task completed all ${DOCS_PER_TASK} inserts successfully!`);
             return;
         }
-        
-        // Generate batch using currentIdx
-        for (let i = 0; i < batchSize; i++) {
-            const idx = currentIdx + i;
+
+        for (let i = 0; i < BATCH_SIZE; i++) {
+            const idx = batchStart + i;
             if (idx >= DOCS_PER_TASK) {
                 break;
             }
@@ -166,24 +153,44 @@ export default function () {
             const id = formatId(setupStart + permutedIdx);
             body += `${id}=insert\n`;
         }
-    } else {
-        for (let i = 0; i < batchSize; i++) {
-            let op = "insert";
-            let id = "";
-            const rand = Math.random();
-            if (rand < 0.40) {
-                op = "insert";
-                localInsertCounter++;
-                id = formatId(insertStart + localInsertCounter);
-            } else if (rand < 0.70) {
-                op = "update";
-                id = pickRandomId();
-            } else {
-                op = "delete";
-                id = pickRandomId();
+
+        // Retry transient batch failures locally inside this iteration so no slice is skipped.
+        const maxAttempts = 5;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            const res = http.post(baseUrl, body, { headers: headers });
+            if (res.status === 200) {
+                return;
             }
-            body += `${id}=${op}\n`;
+            console.log(`Task ${taskIndex} setup slice ${batchStart} failed (status ${res.status}), attempt ${attempt}/${maxAttempts}`);
+            if (attempt < maxAttempts) {
+                sleep(Math.pow(2, attempt - 1));
+            }
         }
+        return;
+    }
+
+    // Live run mode: use globally unique per-iteration offsets so concurrent VUs never collide.
+    const liveInsertOffset = iter * BATCH_SIZE;
+    const seenInBatch = new Set();
+    for (let i = 0; i < BATCH_SIZE; i++) {
+        let op = 'insert';
+        let id = '';
+        const rand = Math.random();
+        if (rand < 0.40) {
+            op = 'insert';
+            id = formatId(insertBase + liveInsertOffset + i);
+        } else if (rand < 0.70) {
+            op = 'update';
+            id = pickRandomId(liveInsertOffset);
+        } else {
+            op = 'delete';
+            id = pickRandomId(liveInsertOffset);
+        }
+        if (seenInBatch.has(id)) {
+            continue;
+        }
+        seenInBatch.add(id);
+        body += `${id}=${op}\n`;
     }
 
     if (body === '') {
@@ -191,22 +198,8 @@ export default function () {
     }
 
     const res = http.post(baseUrl, body, { headers: headers });
-
-    if (res.status === 200) {
-        if (mode === 'setup') {
-            // Only advance pointer on successful commit (HTTP 200)
-            currentIdx += batchSize;
-            if (currentIdx >= DOCS_PER_TASK) {
-                console.log(`Task index ${taskIndex} reached target ${DOCS_PER_TASK} successful inserts. Aborting.`);
-                execution.test.abort(`Task completed all ${DOCS_PER_TASK} inserts successfully!`);
-            }
-        }
-    } else {
-        console.log(`Request failed with status ${res.status}.`);
-        if (mode === 'setup') {
-            console.log(`Task index ${taskIndex}: Batch failed. Will retry index range ${currentIdx} to ${currentIdx + batchSize - 1}.`);
-            // We do NOT advance currentIdx, so it will retry in the next iteration.
-        }
+    if (res.status !== 200) {
+        console.log(`Live request failed with status ${res.status}.`);
     }
 }
 
@@ -214,13 +207,12 @@ function formatId(idx) {
     return 'load-' + String(idx).padStart(10, '0');
 }
 
-function pickRandomId() {
-    const totalLocalPool = DOCS_PER_TASK + localInsertCounter;
+function pickRandomId(insertedSoFar) {
+    const totalLocalPool = DOCS_PER_TASK + insertedSoFar;
     const randIdx = Math.floor(Math.random() * totalLocalPool);
 
     if (randIdx < DOCS_PER_TASK) {
         return formatId(setupStart + randIdx);
-    } else {
-        return formatId(insertStart + (randIdx - DOCS_PER_TASK));
     }
+    return formatId(insertBase + (randIdx - DOCS_PER_TASK));
 }

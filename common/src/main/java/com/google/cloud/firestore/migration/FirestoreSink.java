@@ -16,37 +16,99 @@
 
 package com.google.cloud.firestore.migration;
 
+import com.google.api.gax.rpc.ServerStream;
 import com.google.cloud.Timestamp;
 import com.google.cloud.firestore.v1.FirestoreClient;
+import com.google.firestore.v1.ArrayValue;
 import com.google.firestore.v1.BatchGetDocumentsRequest;
 import com.google.firestore.v1.BatchGetDocumentsResponse;
-import com.google.firestore.v1.BeginTransactionRequest;
-import com.google.firestore.v1.BeginTransactionResponse;
 import com.google.firestore.v1.CommitRequest;
+import com.google.firestore.v1.CommitResponse;
 import com.google.firestore.v1.Document;
+import com.google.firestore.v1.MapValue;
 import com.google.firestore.v1.RollbackRequest;
+import com.google.firestore.v1.TransactionOptions;
 import com.google.firestore.v1.Value;
 import com.google.firestore.v1.Write;
 import com.google.protobuf.ByteString;
-import io.grpc.StatusRuntimeException;
-import java.util.logging.Logger;
-
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Iterator;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Logger;
 
-public class FirestoreSink {
+/**
+ * Writes migrated Firestore documents and deletes to a destination database using per-document
+ * high-water-mark (HWM) transactions backed by a root {@code _ShadowJournal} collection.
+ *
+ * <p>Batch writes ({@link #processBatch(List)}) follow a three-stage pipelined design:
+ *
+ * <ol>
+ *   <li>Deduplicate mutations targeting the same document path, keeping the highest {@code
+ *       commitTime} and recording superseded duplicates as NOOPs.
+ *   <li>Run a non-transactional {@code BatchGetDocuments} pre-filter on {@code _ShadowJournal} to
+ *       drop already-synced NOOPs with zero transaction locks (safe because HWM is monotonic).
+ *   <li>Execute each remaining document in its own isolated, concurrent 1-document read-write
+ *       transaction using {@code BatchGetDocumentsRequest.new_transaction} (2 RTTs: read+begin,
+ *       then commit/rollback).
+ * </ol>
+ */
+public class FirestoreSink implements AutoCloseable {
   private static final Logger logger = Logger.getLogger(FirestoreSink.class.getName());
+
+  static final int DEFAULT_MAX_CONCURRENCY = 32;
+  static final int PREFILTER_BATCH_SIZE = 100;
 
   private final FirestoreClient client;
   private final MigrationMetrics metrics;
   private final String destDbPath;
+  private final int maxConcurrency;
+  private final ExecutorService executor;
 
-  public FirestoreSink(FirestoreClient client, MigrationMetrics metrics, String destProject, String destDatabase) {
+  public FirestoreSink(
+      FirestoreClient client, MigrationMetrics metrics, String destProject, String destDatabase) {
+    this(client, metrics, destProject, destDatabase, DEFAULT_MAX_CONCURRENCY);
+  }
+
+  FirestoreSink(
+      FirestoreClient client,
+      MigrationMetrics metrics,
+      String destProject,
+      String destDatabase,
+      int maxConcurrency) {
     this.client = client;
     this.metrics = metrics;
     this.destDbPath = "projects/" + destProject + "/databases/" + destDatabase;
+    this.maxConcurrency = Math.max(1, maxConcurrency);
+    this.executor = createDaemonExecutor(this.maxConcurrency);
+  }
+
+  private static ExecutorService createDaemonExecutor(int concurrency) {
+    AtomicInteger threadNum = new AtomicInteger(1);
+    ThreadFactory factory =
+        r -> {
+          Thread t = new Thread(r, "firestore-sink-tx-" + threadNum.getAndIncrement());
+          t.setDaemon(true);
+          return t;
+        };
+    return Executors.newFixedThreadPool(concurrency, factory);
+  }
+
+  @Override
+  public void close() {
+    executor.shutdownNow();
   }
 
   public static class Mutation {
@@ -60,189 +122,450 @@ public class FirestoreSink {
       this.doc = doc;
     }
 
-    public String getFullPath() { return fullPath; }
-    public Timestamp getCommitTime() { return commitTime; }
-    public Document getDoc() { return doc; }
-    public boolean isDelete() { return doc == null; }
+    public String getFullPath() {
+      return fullPath;
+    }
+
+    public Timestamp getCommitTime() {
+      return commitTime;
+    }
+
+    public Document getDoc() {
+      return doc;
+    }
+
+    public boolean isDelete() {
+      return doc == null;
+    }
   }
 
   public void process(Document doc) {
+    if (!doc.hasUpdateTime()) {
+      throw new IllegalArgumentException("Document missing update_time: " + doc.getName());
+    }
     com.google.protobuf.Timestamp updateTime = doc.getUpdateTime();
-    Timestamp commitTime = Timestamp.ofTimeSecondsAndNanos(updateTime.getSeconds(), updateTime.getNanos());
+    Timestamp commitTime =
+        Timestamp.ofTimeSecondsAndNanos(updateTime.getSeconds(), updateTime.getNanos());
     process(doc.getName(), commitTime, doc);
   }
 
   public void process(String fullPath, Timestamp commitTime, Document doc) {
-    processBatch(java.util.Collections.singletonList(new Mutation(fullPath, commitTime, doc)));
+    processSingleMutation(new Mutation(fullPath, commitTime, doc));
   }
 
-  public void processBatch(java.util.List<Mutation> mutations) {
+  public void processBatch(List<Mutation> mutations) {
     if (mutations == null || mutations.isEmpty()) {
       return;
     }
 
-    RetryHelper.runWithRetries((context) -> {
-      ByteString transactionId = null;
-      try {
-        BeginTransactionRequest.Builder beginRequestBuilder = BeginTransactionRequest.newBuilder()
-            .setDatabase(destDbPath);
-            
-        if (context.getPreviousTransactionId() != null) {
-          com.google.firestore.v1.TransactionOptions.ReadWrite readWriteOptions = 
-              com.google.firestore.v1.TransactionOptions.ReadWrite.newBuilder()
-                  .setRetryTransaction(context.getPreviousTransactionId())
-                  .build();
-                  
-          com.google.firestore.v1.TransactionOptions options = 
-              com.google.firestore.v1.TransactionOptions.newBuilder()
-                  .setReadWrite(readWriteOptions)
-                  .build();
-                  
-          beginRequestBuilder.setOptions(options);
-        }
+    if (mutations.size() == 1) {
+      processSingleMutation(mutations.get(0));
+      return;
+    }
 
-        BeginTransactionResponse beginResponse = client.beginTransaction(beginRequestBuilder.build());
-        transactionId = beginResponse.getTransaction();
-        context.setTransactionId(transactionId); // Store for subsequent retries
-
-        // Build BatchGet request for all journals
-        BatchGetDocumentsRequest.Builder getRequestBuilder = BatchGetDocumentsRequest.newBuilder()
-            .setDatabase(destDbPath)
-            .setTransaction(transactionId);
-            
-        java.util.Map<String, Mutation> mutationMap = new java.util.HashMap<>();
-        java.util.List<String> journalPaths = new java.util.ArrayList<>();
-        
-        for (Mutation mut : mutations) {
-          String fullPath = mut.getFullPath();
-          
-          String hashedName = hashDocName(fullPath);
-          String journalPath = destDbPath + "/documents/_ShadowJournal/" + hashedName;
-          
-          mutationMap.put(journalPath, mut);
-          journalPaths.add(journalPath);
-          getRequestBuilder.addDocuments(journalPath);
-        }
-
-        Iterator<BatchGetDocumentsResponse> responseIterator = client.batchGetDocumentsCallable().call(getRequestBuilder.build()).iterator();
-        
-        java.util.Map<String, Timestamp> hwmMap = new java.util.HashMap<>();
-        while (responseIterator.hasNext()) {
-          BatchGetDocumentsResponse resp = responseIterator.next();
-          if (resp.hasFound()) {
-            Document journalDoc = resp.getFound();
-            Value hwmVal = journalDoc.getFieldsMap().get("hwm");
-            if (hwmVal != null && hwmVal.hasTimestampValue()) {
-              com.google.protobuf.Timestamp ts = hwmVal.getTimestampValue();
-              hwmMap.put(journalDoc.getName(), Timestamp.ofTimeSecondsAndNanos(ts.getSeconds(), ts.getNanos()));
-            }
-          }
-        }
-
-        CommitRequest.Builder commitBuilder = CommitRequest.newBuilder()
-            .setDatabase(destDbPath)
-            .setTransaction(transactionId);
-
-        java.util.List<Mutation> committedMutations = new java.util.ArrayList<>();
-        int writeCount = 0;
-
-        for (String journalPath : journalPaths) {
-          Mutation mut = mutationMap.get(journalPath);
-          String fullPath = mut.getFullPath();
-          String destFullPath = getDestFullPath(fullPath);
-          
-          Timestamp commitTime = mut.getCommitTime();
-          Timestamp existingHwm = hwmMap.getOrDefault(journalPath, Timestamp.ofTimeSecondsAndNanos(0, 0));
-
-          if (commitTime.compareTo(existingHwm) > 0) {
-            MigrationMetrics.Operation op;
-            if (mut.isDelete()) {
-              commitBuilder.addWrites(Write.newBuilder().setDelete(destFullPath));
-              op = MigrationMetrics.Operation.DELETE;
-            } else {
-              Document destDoc = Document.newBuilder(mut.getDoc())
-                  .setName(destFullPath)
-                  .build();
-              commitBuilder.addWrites(Write.newBuilder().setUpdate(destDoc));
-              op = MigrationMetrics.Operation.WRITE;
-            }
-            
-            Document journalDoc = Document.newBuilder()
-                .setName(journalPath)
-                .putFields("hwm", Value.newBuilder().setTimestampValue(
-                    com.google.protobuf.Timestamp.newBuilder()
-                        .setSeconds(commitTime.getSeconds())
-                        .setNanos(commitTime.getNanos())
-                        .build()
-                ).build())
-                .build();
-            commitBuilder.addWrites(Write.newBuilder().setUpdate(journalDoc));
-            
-            committedMutations.add(mut);
-            metrics.recordOperation(op);
-            writeCount++;
-          } else {
-            MigrationMetrics.Operation op = mut.isDelete() ? MigrationMetrics.Operation.NOOP_DELETE : MigrationMetrics.Operation.NOOP_WRITE;
-            metrics.recordOperation(op);
-          }
-        }
-
-        if (writeCount > 0) {
-          com.google.firestore.v1.CommitResponse commitResponse = client.commit(commitBuilder.build());
-          com.google.protobuf.Timestamp destCommitTime = commitResponse.getCommitTime();
-          
-          long destCommitMillis = timestampToMillis(destCommitTime);
-          
-          for (Mutation mut : committedMutations) {
-            metrics.recordLag(destCommitMillis - timestampToMillis(mut.getCommitTime()));
-          }
-          logger.info("Batch committed successfully with " + writeCount + " writes.");
-        } else {
-          client.rollback(RollbackRequest.newBuilder()
-              .setDatabase(destDbPath)
-              .setTransaction(transactionId)
-              .build());
-          logger.info("Batch rolled back: 0 documents required update.");
-        }
-        return null;
-
-      } catch (Exception e) {
-        if (transactionId != null && !transactionId.isEmpty()) {
-          try {
-            client.rollback(RollbackRequest.newBuilder()
-                .setDatabase(destDbPath)
-                .setTransaction(transactionId)
-                .build());
-          } catch (Exception re) {
-            logger.warning("Failed to rollback transaction " + transactionId + " after failure: " + re.getMessage());
-          }
-        }
-        throw e;
+    // 1. Deduplicate by canonical journal path, keeping the strictly highest commitTime.
+    Map<String, Mutation> deduplicated = new LinkedHashMap<>();
+    for (Mutation mut : mutations) {
+      String journalPath = getJournalPath(mut.getFullPath());
+      Mutation existing = deduplicated.get(journalPath);
+      if (existing == null) {
+        deduplicated.put(journalPath, mut);
+      } else if (mut.getCommitTime().compareTo(existing.getCommitTime()) > 0) {
+        metrics.recordOperation(noopOperation(existing));
+        deduplicated.put(journalPath, mut);
+      } else {
+        metrics.recordOperation(noopOperation(mut));
       }
-    }, "batch commit");
+    }
+
+    if (deduplicated.size() == 1) {
+      processSingleMutation(deduplicated.values().iterator().next());
+      return;
+    }
+
+    // 2. Non-transactional pre-filter on _ShadowJournal to drop monotonic NOOPs with zero locks.
+    List<Mutation> candidates = preFilterNoops(deduplicated);
+    if (candidates.isEmpty()) {
+      return;
+    }
+
+    if (candidates.size() == 1 || maxConcurrency == 1) {
+      for (Mutation candidate : candidates) {
+        processSingleMutation(candidate);
+      }
+      return;
+    }
+
+    // 3. Execute remaining documents concurrently, each in an isolated 1-doc transaction.
+    List<CompletableFuture<Void>> futures = new ArrayList<>(candidates.size());
+    for (Mutation candidate : candidates) {
+      futures.add(CompletableFuture.runAsync(() -> processSingleMutation(candidate), executor));
+    }
+
+    RuntimeException firstFailure = null;
+    for (CompletableFuture<Void> future : futures) {
+      try {
+        future.join();
+      } catch (CompletionException ce) {
+        Throwable cause = ce.getCause();
+        RuntimeException runtimeCause =
+            cause instanceof RuntimeException ? (RuntimeException) cause : new RuntimeException(cause);
+        if (firstFailure == null) {
+          firstFailure = runtimeCause;
+        } else {
+          firstFailure.addSuppressed(runtimeCause);
+        }
+      }
+    }
+
+    if (firstFailure != null) {
+      throw firstFailure;
+    }
+  }
+
+  private List<Mutation> preFilterNoops(Map<String, Mutation> journalToMutation) {
+    List<String> journalPaths = new ArrayList<>(journalToMutation.keySet());
+    Map<String, Timestamp> observedHwms = new HashMap<>();
+
+    try {
+      for (int i = 0; i < journalPaths.size(); i += PREFILTER_BATCH_SIZE) {
+        int end = Math.min(i + PREFILTER_BATCH_SIZE, journalPaths.size());
+        List<String> chunk = journalPaths.subList(i, end);
+
+        BatchGetDocumentsRequest preFilterReq =
+            BatchGetDocumentsRequest.newBuilder()
+                .setDatabase(destDbPath)
+                .addAllDocuments(chunk)
+                .build();
+
+        ServerStream<BatchGetDocumentsResponse> stream =
+            client.batchGetDocumentsCallable().call(preFilterReq);
+        boolean completed = false;
+        try {
+          for (BatchGetDocumentsResponse resp : stream) {
+            if (resp.hasFound()) {
+              Document journalDoc = resp.getFound();
+              observedHwms.put(journalDoc.getName(), extractJournalHwm(journalDoc));
+            }
+          }
+          completed = true;
+        } finally {
+          if (!completed) {
+            stream.cancel();
+          }
+        }
+      }
+    } catch (IllegalStateException corruptJournal) {
+      // Corrupt journal state must never be silently bypassed.
+      throw corruptJournal;
+    } catch (Exception e) {
+      // Pre-filter is strictly an optimization; fall back to transactional path on transient error.
+      logger.warning(
+          "Non-transactional _ShadowJournal pre-filter failed; falling back to transactional path: "
+              + e.getMessage());
+      return new ArrayList<>(journalToMutation.values());
+    }
+
+    List<Mutation> remaining = new ArrayList<>();
+    for (Map.Entry<String, Mutation> entry : journalToMutation.entrySet()) {
+      String journalPath = entry.getKey();
+      Mutation mut = entry.getValue();
+      Timestamp existingHwm = observedHwms.get(journalPath);
+      if (existingHwm != null && mut.getCommitTime().compareTo(existingHwm) <= 0) {
+        metrics.recordOperation(noopOperation(mut));
+      } else {
+        remaining.add(mut);
+      }
+    }
+    return remaining;
+  }
+
+  private void processSingleMutation(Mutation mut) {
+    String fullPath = mut.getFullPath();
+    String journalPath = getJournalPath(fullPath);
+    String destFullPath = getDestFullPath(fullPath);
+    Timestamp commitTime = mut.getCommitTime();
+
+    RetryHelper.runWithRetries(
+        context -> {
+          ByteString transactionId = null;
+          boolean commitAttempted = false;
+          try {
+            TransactionOptions.ReadWrite.Builder readWriteBuilder =
+                TransactionOptions.ReadWrite.newBuilder();
+            if (context.getPreviousTransactionId() != null) {
+              readWriteBuilder.setRetryTransaction(context.getPreviousTransactionId());
+            }
+
+            BatchGetDocumentsRequest getRequest =
+                BatchGetDocumentsRequest.newBuilder()
+                    .setDatabase(destDbPath)
+                    .addDocuments(journalPath)
+                    .setNewTransaction(
+                        TransactionOptions.newBuilder()
+                            .setReadWrite(readWriteBuilder.build())
+                            .build())
+                    .build();
+
+            Timestamp existingHwm = null;
+            ServerStream<BatchGetDocumentsResponse> stream =
+                client.batchGetDocumentsCallable().call(getRequest);
+            boolean streamCompleted = false;
+            try {
+              for (BatchGetDocumentsResponse resp : stream) {
+                if (!resp.getTransaction().isEmpty()) {
+                  transactionId = resp.getTransaction();
+                }
+                if (resp.hasFound()) {
+                  existingHwm = extractJournalHwm(resp.getFound());
+                }
+              }
+              streamCompleted = true;
+            } finally {
+              if (!streamCompleted) {
+                stream.cancel();
+              }
+            }
+
+            if (transactionId == null || transactionId.isEmpty()) {
+              context.clearTransactionId();
+              throw new IllegalStateException(
+                  "BatchGetDocuments(new_transaction) did not return a transaction ID for "
+                      + journalPath);
+            }
+            context.setTransactionId(transactionId);
+
+            if (existingHwm == null || commitTime.compareTo(existingHwm) > 0) {
+              CommitRequest.Builder commitBuilder =
+                  CommitRequest.newBuilder()
+                      .setDatabase(destDbPath)
+                      .setTransaction(transactionId);
+
+              MigrationMetrics.Operation op;
+              if (mut.isDelete()) {
+                commitBuilder.addWrites(Write.newBuilder().setDelete(destFullPath));
+                op = MigrationMetrics.Operation.DELETE;
+              } else {
+                String sourceDocsPrefix = extractDocumentsPrefix(fullPath);
+                String destDocsPrefix = destDbPath + "/documents/";
+                Document destDoc =
+                    rewriteDocumentForDestination(
+                        mut.getDoc(), destFullPath, sourceDocsPrefix, destDocsPrefix);
+                commitBuilder.addWrites(Write.newBuilder().setUpdate(destDoc));
+                op = MigrationMetrics.Operation.WRITE;
+              }
+
+              Document journalDoc =
+                  Document.newBuilder()
+                      .setName(journalPath)
+                      .putFields(
+                          "hwm",
+                          Value.newBuilder()
+                              .setTimestampValue(
+                                  com.google.protobuf.Timestamp.newBuilder()
+                                      .setSeconds(commitTime.getSeconds())
+                                      .setNanos(commitTime.getNanos())
+                                      .build())
+                              .build())
+                      .build();
+              commitBuilder.addWrites(Write.newBuilder().setUpdate(journalDoc));
+
+              commitAttempted = true;
+              CommitResponse commitResponse = client.commit(commitBuilder.build());
+
+              // Emit metrics strictly after commit succeeds.
+              metrics.recordOperation(op);
+              long destCommitMillis = timestampToMillis(commitResponse.getCommitTime());
+              metrics.recordLag(Math.max(0L, destCommitMillis - timestampToMillis(commitTime)));
+              logger.fine("Committed 1 document transaction for " + destFullPath);
+            } else {
+              client.rollback(
+                  RollbackRequest.newBuilder()
+                      .setDatabase(destDbPath)
+                      .setTransaction(transactionId)
+                      .build());
+              metrics.recordOperation(noopOperation(mut));
+              logger.fine("Rolled back 1-doc NOOP transaction for " + destFullPath);
+            }
+            return null;
+          } catch (Exception e) {
+            if (!commitAttempted) {
+              if (transactionId != null && !transactionId.isEmpty()) {
+                try {
+                  client.rollback(
+                      RollbackRequest.newBuilder()
+                          .setDatabase(destDbPath)
+                          .setTransaction(transactionId)
+                          .build());
+                } catch (Exception re) {
+                  logger.warning(
+                      "Failed to rollback transaction after pre-commit failure: "
+                          + re.getMessage());
+                }
+              } else {
+                // Failed before receiving a new transaction handle; clear stale retry token.
+                context.clearTransactionId();
+              }
+            }
+            throw e;
+          }
+        },
+        "document commit");
+  }
+
+  private static Timestamp extractJournalHwm(Document journalDoc) {
+    Value hwmVal = journalDoc.getFieldsMap().get("hwm");
+    if (hwmVal == null || !hwmVal.hasTimestampValue()) {
+      throw new IllegalStateException(
+          "Corrupt _ShadowJournal document missing timestamp field 'hwm': "
+              + journalDoc.getName());
+    }
+    com.google.protobuf.Timestamp ts = hwmVal.getTimestampValue();
+    return Timestamp.ofTimeSecondsAndNanos(ts.getSeconds(), ts.getNanos());
+  }
+
+  private static MigrationMetrics.Operation noopOperation(Mutation mut) {
+    return mut.isDelete()
+        ? MigrationMetrics.Operation.NOOP_DELETE
+        : MigrationMetrics.Operation.NOOP_WRITE;
+  }
+
+  private String getJournalPath(String sourceFullPath) {
+    return destDbPath + "/documents/_ShadowJournal/" + hashDocName(sourceFullPath);
+  }
+
+  private static int findRelativeDocumentPathStart(String sourceFullPath) {
+    if (sourceFullPath == null || !sourceFullPath.startsWith("projects/")) {
+      throw new IllegalArgumentException("Invalid document path: " + sourceFullPath);
+    }
+    int projectStart = "projects/".length();
+    int slashAfterProject = sourceFullPath.indexOf('/', projectStart);
+    if (slashAfterProject <= projectStart
+        || !sourceFullPath.startsWith("/databases/", slashAfterProject)) {
+      throw new IllegalArgumentException("Invalid document path: " + sourceFullPath);
+    }
+    int dbStart = slashAfterProject + "/databases/".length();
+    int slashAfterDb = sourceFullPath.indexOf('/', dbStart);
+    if (slashAfterDb <= dbStart || !sourceFullPath.startsWith("/documents/", slashAfterDb)) {
+      throw new IllegalArgumentException("Invalid document path: " + sourceFullPath);
+    }
+    return slashAfterDb + "/documents/".length();
+  }
+
+  static String extractRelativeDocumentPath(String sourceFullPath) {
+    return sourceFullPath.substring(findRelativeDocumentPathStart(sourceFullPath));
+  }
+
+  static String extractDocumentsPrefix(String sourceFullPath) {
+    return sourceFullPath.substring(0, findRelativeDocumentPathStart(sourceFullPath));
+  }
+
+  public static boolean isShadowJournalDocument(String docName) {
+    if (docName == null || !docName.startsWith("projects/")) {
+      return false;
+    }
+    try {
+      String rel = extractRelativeDocumentPath(docName);
+      return rel.equals("_ShadowJournal") || rel.startsWith("_ShadowJournal/");
+    } catch (IllegalArgumentException e) {
+      return false;
+    }
+  }
+
+  static Document rewriteDocumentForDestination(
+      Document doc, String destFullPath, String sourceDocsPrefix, String destDocsPrefix) {
+    Document.Builder builder = Document.newBuilder(doc).setName(destFullPath);
+    if (sourceDocsPrefix.equals(destDocsPrefix)) {
+      return builder.build();
+    }
+    for (Map.Entry<String, Value> entry : doc.getFieldsMap().entrySet()) {
+      Value original = entry.getValue();
+      Value rewritten = rewriteValueReferences(original, sourceDocsPrefix, destDocsPrefix);
+      if (rewritten != original) {
+        builder.putFields(entry.getKey(), rewritten);
+      }
+    }
+    return builder.build();
+  }
+
+  private static Value rewriteValueReferences(
+      Value value, String sourceDocsPrefix, String destDocsPrefix) {
+    switch (value.getValueTypeCase()) {
+      case REFERENCE_VALUE:
+        {
+          String ref = value.getReferenceValue();
+          if (ref.startsWith(sourceDocsPrefix)) {
+            return Value.newBuilder()
+                .setReferenceValue(destDocsPrefix + ref.substring(sourceDocsPrefix.length()))
+                .build();
+          }
+          return value;
+        }
+      case MAP_VALUE:
+        {
+          MapValue mapValue = value.getMapValue();
+          MapValue.Builder mapBuilder = null;
+          for (Map.Entry<String, Value> entry : mapValue.getFieldsMap().entrySet()) {
+            Value original = entry.getValue();
+            Value rewritten = rewriteValueReferences(original, sourceDocsPrefix, destDocsPrefix);
+            if (rewritten != original) {
+              if (mapBuilder == null) {
+                mapBuilder = mapValue.toBuilder();
+              }
+              mapBuilder.putFields(entry.getKey(), rewritten);
+            }
+          }
+          return mapBuilder == null
+              ? value
+              : Value.newBuilder().setMapValue(mapBuilder.build()).build();
+        }
+      case ARRAY_VALUE:
+        {
+          ArrayValue arrayValue = value.getArrayValue();
+          ArrayValue.Builder arrayBuilder = null;
+          int count = arrayValue.getValuesCount();
+          for (int i = 0; i < count; i++) {
+            Value original = arrayValue.getValues(i);
+            Value rewritten = rewriteValueReferences(original, sourceDocsPrefix, destDocsPrefix);
+            if (rewritten != original) {
+              if (arrayBuilder == null) {
+                arrayBuilder = arrayValue.toBuilder();
+              }
+              arrayBuilder.setValues(i, rewritten);
+            }
+          }
+          return arrayBuilder == null
+              ? value
+              : Value.newBuilder().setArrayValue(arrayBuilder.build()).build();
+        }
+      default:
+        return value;
+    }
   }
 
   private String getDestFullPath(String sourceFullPath) {
-    int documentsIdx = sourceFullPath.indexOf("/documents/");
-    if (documentsIdx == -1) {
-        throw new IllegalArgumentException("Invalid document path: " + sourceFullPath);
-    }
-    return destDbPath + "/documents/" + sourceFullPath.substring(documentsIdx + 11);
+    return destDbPath + "/documents/" + extractRelativeDocumentPath(sourceFullPath);
   }
 
   private long timestampToMillis(com.google.protobuf.Timestamp ts) {
-    return (ts.getSeconds() * 1000) + (ts.getNanos() / 1000000);
+    return (ts.getSeconds() * 1000) + (ts.getNanos() / 1_000_000);
   }
 
   private long timestampToMillis(Timestamp ts) {
-    return (ts.getSeconds() * 1000) + (ts.getNanos() / 1000000);
+    return (ts.getSeconds() * 1000) + (ts.getNanos() / 1_000_000);
   }
 
+  /**
+   * Computes a collision-resistant, Firestore-valid document ID from the canonical relative
+   * document path so Eventarc and Dataflow always map to the same {@code _ShadowJournal} entry even
+   * across project ID vs project number representations.
+   */
   String hashDocName(String name) {
+    String canonicalKey = extractRelativeDocumentPath(name);
     try {
       MessageDigest md = MessageDigest.getInstance("SHA-256");
-      byte[] hashValue = md.digest(name.getBytes(StandardCharsets.UTF_8));
-      return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(hashValue);
+      byte[] hashValue = md.digest(canonicalKey.getBytes(StandardCharsets.UTF_8));
+      return Base64.getUrlEncoder().withoutPadding().encodeToString(hashValue);
     } catch (NoSuchAlgorithmException e) {
       throw new RuntimeException("SHA-256 not found", e);
     }

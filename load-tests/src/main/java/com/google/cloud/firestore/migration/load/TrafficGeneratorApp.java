@@ -16,45 +16,83 @@
 
 package com.google.cloud.firestore.migration.load;
 
-import com.google.cloud.functions.HttpFunction;
-import com.google.cloud.functions.HttpRequest;
-import com.google.cloud.functions.HttpResponse;
+import com.google.api.gax.rpc.ApiException;
+import com.google.api.gax.rpc.ResourceExhaustedException;
 import com.google.cloud.firestore.Firestore;
 import com.google.cloud.firestore.FirestoreOptions;
 import com.google.cloud.firestore.WriteBatch;
-
+import com.google.cloud.functions.HttpFunction;
+import com.google.cloud.functions.HttpRequest;
+import com.google.cloud.functions.HttpResponse;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
-import com.google.api.gax.rpc.ApiException;
-import com.google.api.gax.rpc.ResourceExhaustedException;
+import java.util.concurrent.ThreadLocalRandom;
 
 public class TrafficGeneratorApp implements HttpFunction {
-    
+
+    static final int MAX_WRITE_BATCH_OPS = 500;
+    private static final String STATIC_PAYLOAD = "A".repeat(1024);
+
     private final Firestore db;
     private final String collectionName;
-    private static final String STATIC_PAYLOAD = "A".repeat(1024);
 
     public TrafficGeneratorApp() {
         String project = System.getenv("SOURCE_PROJECT");
         String databaseId = System.getenv("SOURCE_DB");
         this.collectionName = System.getenv().getOrDefault("COLLECTION_NAME", "test_data");
 
-        if (project == null || databaseId == null) {
-            throw new RuntimeException("SOURCE_PROJECT and SOURCE_DB must be set");
+        if (project == null || project.trim().isEmpty()
+                || databaseId == null || databaseId.trim().isEmpty()) {
+            throw new IllegalStateException("SOURCE_PROJECT and SOURCE_DB must be set");
         }
 
         this.db = FirestoreOptions.newBuilder()
-            .setProjectId(project)
-            .setDatabaseId(databaseId)
-            .build()
-            .getService();
+                .setProjectId(project)
+                .setDatabaseId(databaseId)
+                .build()
+                .getService();
+    }
+
+    // Visible for testing
+    TrafficGeneratorApp(Firestore db, String collectionName) {
+        this.db = db;
+        this.collectionName = collectionName;
+    }
+
+    /**
+     * Parses line-separated {@code docId=op} lines and deduplicates repeated document IDs within a
+     * single request (keeping the last operation per document ID so a single Firestore {@code
+     * WriteBatch} never contains duplicate mutations for the same document).
+     */
+    static LinkedHashMap<String, String> parseAndDeduplicateOperations(String body) {
+        LinkedHashMap<String, String> opsByDocId = new LinkedHashMap<>();
+        String[] lines = body.split("\\r?\\n");
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) {
+                continue;
+            }
+            String[] parts = line.split("=", -1);
+            if (parts.length != 2 || parts[0].isEmpty()) {
+                throw new IllegalArgumentException("Invalid format in line: " + line);
+            }
+            String docId = parts[0];
+            String op = parts[1];
+            if (!"insert".equals(op) && !"update".equals(op) && !"delete".equals(op)) {
+                throw new IllegalArgumentException("Invalid operation: " + op + " in line: " + line);
+            }
+            opsByDocId.put(docId, op);
+        }
+        return opsByDocId;
     }
 
     @Override
     public void service(HttpRequest request, HttpResponse response) throws IOException {
-        // Read body
         StringBuilder sb = new StringBuilder();
         try (var reader = request.getReader()) {
             String line;
@@ -70,41 +108,53 @@ public class TrafficGeneratorApp implements HttpFunction {
             return;
         }
 
-        String[] lines = body.split("\n");
-        WriteBatch batch = db.batch();
-        int count = 0;
+        LinkedHashMap<String, String> opsByDocId;
+        try {
+            opsByDocId = parseAndDeduplicateOperations(body);
+        } catch (IllegalArgumentException e) {
+            response.setStatusCode(400);
+            response.getWriter().write(e.getMessage());
+            return;
+        }
+
+        if (opsByDocId.isEmpty()) {
+            response.setStatusCode(400);
+            response.getWriter().write("Empty request body");
+            return;
+        }
 
         Map<String, Object> data = new HashMap<>();
         data.put("stage", "load_test");
         data.put("time", System.currentTimeMillis());
         data.put("randomPayload", STATIC_PAYLOAD);
 
-        for (String line : lines) {
-            String[] parts = line.split("=");
-            if (parts.length != 2) {
-                response.setStatusCode(400);
-                response.getWriter().write("Invalid format in line: " + line);
+        List<Map.Entry<String, String>> entries = new ArrayList<>(opsByDocId.entrySet());
+        int totalOps = entries.size();
+
+        for (int start = 0; start < totalOps; start += MAX_WRITE_BATCH_OPS) {
+            int end = Math.min(start + MAX_WRITE_BATCH_OPS, totalOps);
+            WriteBatch batch = db.batch();
+            for (int i = start; i < end; i++) {
+                Map.Entry<String, String> entry = entries.get(i);
+                String docId = entry.getKey();
+                String op = entry.getValue();
+                if ("delete".equals(op)) {
+                    batch.delete(db.collection(collectionName).document(docId));
+                } else {
+                    batch.set(db.collection(collectionName).document(docId), data);
+                }
+            }
+
+            if (!commitBatchWithRetries(batch, response)) {
                 return;
             }
-            String docId = parts[0];
-            String op = parts[1];
-
-            switch (op) {
-                case "insert":
-                case "update":
-                    batch.set(db.collection(collectionName).document(docId), data);
-                    break;
-                case "delete":
-                    batch.delete(db.collection(collectionName).document(docId));
-                    break;
-                default:
-                    response.setStatusCode(400);
-                    response.getWriter().write("Invalid operation: " + op + " in line: " + line);
-                    return;
-            }
-            count++;
         }
 
+        response.setStatusCode(200);
+        response.getWriter().write("OK processed " + totalOps + " operations");
+    }
+
+    private boolean commitBatchWithRetries(WriteBatch batch, HttpResponse response) throws IOException {
         int maxRetries = 5;
         long baseDelayMs = 1000;
         int retries = 0;
@@ -112,13 +162,15 @@ public class TrafficGeneratorApp implements HttpFunction {
         while (true) {
             try {
                 batch.commit().get();
-                response.setStatusCode(200);
-                response.getWriter().write("OK processed " + count + " operations");
-                break; // Success, exit loop
-            } catch (InterruptedException | ExecutionException e) {
+                return true;
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                response.setStatusCode(500);
+                response.getWriter().write("Interrupted while committing to Firestore: " + ie.getMessage());
+                return false;
+            } catch (ExecutionException e) {
                 Throwable cause = e.getCause();
                 boolean shouldRetry = false;
-                
                 if (cause instanceof ApiException) {
                     ApiException apiException = (ApiException) cause;
                     if (apiException.isRetryable() || apiException instanceof ResourceExhaustedException) {
@@ -128,23 +180,23 @@ public class TrafficGeneratorApp implements HttpFunction {
 
                 if (shouldRetry && retries < maxRetries) {
                     retries++;
-                    // Exponential backoff with jitter
-                    long delay = baseDelayMs * (long) Math.pow(2, retries) + (long) (Math.random() * 1000);
-                    System.err.println("Retryable error writing to Firestore (e.g., RESOURCE_EXHAUSTED). Retrying in " + delay + " ms (retry " + retries + "/" + maxRetries + ")... Error: " + cause.getMessage());
+                    long delay = baseDelayMs * (1L << retries) + ThreadLocalRandom.current().nextLong(1000);
+                    System.err.println("Retryable error writing to Firestore. Retrying in " + delay
+                            + " ms (retry " + retries + "/" + maxRetries + ")... Error: " + cause.getMessage());
                     try {
                         Thread.sleep(delay);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         response.setStatusCode(500);
                         response.getWriter().write("Interrupted during retry backoff: " + ie.getMessage());
-                        return;
+                        return false;
                     }
                 } else {
                     System.err.println("ERROR writing to Firestore after " + retries + " retries: " + e.getMessage());
                     e.printStackTrace(System.err);
                     response.setStatusCode(500);
                     response.getWriter().write("Error writing to Firestore: " + e.getMessage());
-                    break; // Fatal error or max retries exceeded, exit loop
+                    return false;
                 }
             }
         }

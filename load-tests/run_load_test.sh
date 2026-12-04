@@ -14,19 +14,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-set -xeo pipefail
+set -euo pipefail
 
 echo "==========================================================="
 echo "   Firestore Migration End-to-End Scale & Validation Test  "
 echo "==========================================================="
 
-if [ -z "$PROJECT_ID" ]; then
-    echo "ERROR: PROJECT_ID environment variable is missing."
+if [[ -z "${PROJECT_ID:-}" ]]; then
+    echo "ERROR: PROJECT_ID environment variable is missing." >&2
     exit 1
 fi
 
 # Parse arguments
 POPULATE_ONLY=false
+NO_CLEANUP=false
 EXISTING_SOURCE_DB=""
 SRC_LOCATION="us-central1"
 DEST_LOCATION="us-central1"
@@ -60,7 +61,7 @@ export SOURCE_PROJECT="$PROJECT_ID"
 export DEST_PROJECT="$PROJECT_ID"
 TIMESTAMP=$(date +%s)
 
-if [ -n "$EXISTING_SOURCE_DB" ]; then
+if [[ -n "$EXISTING_SOURCE_DB" ]]; then
     export SOURCE_DB="$EXISTING_SOURCE_DB"
 else
     export SOURCE_DB="migration-test-src-$TIMESTAMP"
@@ -69,7 +70,7 @@ fi
 export DEST_DB="migration-test-dst-$TIMESTAMP"
 export COLLECTION_NAME="load_test_data"
 
-# Default to False for 20M docs, set to true via env for 10k test
+# Default to false for full-scale load test; set DRY_RUN=true for 10k doc smoke test
 export DRY_RUN="${DRY_RUN:-false}"
 
 # --- Helper Functions ---
@@ -85,7 +86,8 @@ log_step_start() {
 log_step_end() {
   local step_name="$1"
   local start_time="$2"
-  local end_time=$(date +%s)
+  local end_time
+  end_time=$(date +%s)
   local duration=$((end_time - start_time))
   local min=$((duration / 60))
   local sec=$((duration % 60))
@@ -95,18 +97,44 @@ log_step_end() {
   echo "-----------------------------------------------------------"
 }
 
+iso_utc_offset_seconds() {
+  python3 -c '
+import datetime, sys
+delta = int(sys.argv[1])
+dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=delta)
+print(dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+' "$1"
+}
+
+query_live_metrics_timeseries() {
+  local start_time="$1"
+  local end_time="$2"
+  local token
+  token=$(gcloud auth application-default print-access-token 2>/dev/null || gcloud auth print-access-token)
+  if [[ -z "$token" ]]; then
+    echo "ERROR: Failed to obtain GCP access token for Cloud Monitoring query." >&2
+    return 1
+  fi
+  # Pass Bearer token via curl stdin config so it never appears in logs or process argv.
+  curl -fsS --config - \
+    "https://monitoring.googleapis.com/v3/projects/${PROJECT_ID}/timeSeries?filter=metric.type%3D%22logging.googleapis.com%2Fuser%2Fmigration_doc_count%22%20AND%20metric.labels.source%3D%22live%22&interval.startTime=${start_time}&interval.endTime=${end_time}" <<EOF
+header = "Authorization: Bearer ${token}"
+EOF
+}
+
 # --- Step Functions ---
 
 step_create_databases() {
-  local start=$(log_step_start "Create Databases")
-  if [ -z "$EXISTING_SOURCE_DB" ]; then
+  local start
+  start=$(log_step_start "Create Databases")
+  if [[ -z "$EXISTING_SOURCE_DB" ]]; then
     echo "Creating Source Database: $SOURCE_DB (Location: $SRC_LOCATION)"
     gcloud firestore databases create --project="$PROJECT_ID" --database="$SOURCE_DB" --type=firestore-native --location="$SRC_LOCATION" --quiet
   else
     echo "Using existing source database: $SOURCE_DB"
   fi
-  
-  if [ "$POPULATE_ONLY" = "false" ]; then
+
+  if [[ "$POPULATE_ONLY" = "false" ]]; then
     echo "Creating Destination Database: $DEST_DB (Location: $DEST_LOCATION)"
     gcloud firestore databases create --project="$PROJECT_ID" --database="$DEST_DB" --type=firestore-native --location="$DEST_LOCATION" --quiet
   else
@@ -116,7 +144,8 @@ step_create_databases() {
 }
 
 step_build_artifacts() {
-  local start=$(log_step_start "Build Artifacts")
+  local start
+  start=$(log_step_start "Build Artifacts")
   (
     cd load-tests
     mvn clean package -DskipTests
@@ -125,7 +154,8 @@ step_build_artifacts() {
 }
 
 step_deploy_resources() {
-  local start=$(log_step_start "Deploy Resources")
+  local start
+  start=$(log_step_start "Deploy Resources")
   (
     cd load-tests
     echo "Deploying Traffic Generator (Endpoint) to Cloud Run..."
@@ -136,7 +166,7 @@ step_deploy_resources() {
         --set-env-vars "SOURCE_PROJECT=$SOURCE_PROJECT,SOURCE_DB=$SOURCE_DB,COLLECTION_NAME=$COLLECTION_NAME,GOOGLE_FUNCTION_TARGET=com.google.cloud.firestore.migration.load.TrafficGeneratorApp" \
         --max-instances=500 \
         --quiet
-        
+
     PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format="value(projectNumber)")
     gcloud run services add-iam-policy-binding firestore-traffic-generator \
         --region="$SRC_LOCATION" \
@@ -144,15 +174,14 @@ step_deploy_resources() {
         --role=roles/run.invoker \
         --project="$PROJECT_ID" \
         --quiet
-        
+
     TRAFFIC_URL=$(gcloud run services describe firestore-traffic-generator --project "$PROJECT_ID" --region "$SRC_LOCATION" --format="value(status.url)")
-    
+
     echo "Deploying k6 Load Generator Cloud Run Jobs..."
     mkdir -p k6-build
     cp load_test.js k6-build/
     chmod 644 k6-build/load_test.js
-    
-    # Write entrypoint wrapper to map exit code 108 (k6 abort) to 0 (success) for Cloud Run
+
     cat <<'EOF' > k6-build/entrypoint.sh
 #!/bin/sh
 k6 "$@"
@@ -179,14 +208,11 @@ EOF
     gcloud builds submit --tag gcr.io/"$PROJECT_ID"/firestore-k6-load:latest k6-build/
     rm -rf k6-build
 
-    # Configure QPS based on test scale (Option B vs Dry Run)
-    if [ "$DRY_RUN" = "true" ]; then
+    if [[ "$DRY_RUN" = "true" ]]; then
         LOADER_QPS=100
         TRAFFIC_QPS=10
     else
-        # Flat 10K QPS Data Loader: 250 QPS/task * 40 tasks = 10,000 QPS
         LOADER_QPS=250
-        # Static Base Live Traffic: 250 QPS/task * 40 tasks = 10,000 QPS
         TRAFFIC_QPS=250
     fi
 
@@ -215,14 +241,13 @@ EOF
         --set-env-vars "TARGET_URL=$TRAFFIC_URL,DRY_RUN=$DRY_RUN,QPS_PER_TASK=$TRAFFIC_QPS,MODE=run" \
         --args="run,/load_test.js,--summary-mode=disabled" \
         --quiet
-
-
   )
   log_step_end "Deploy Resources" "$start"
 }
 
 step_load_initial_data() {
-  local start=$(log_step_start "Load Initial Data")
+  local start
+  start=$(log_step_start "Load Initial Data")
   echo "Executing Setup Cloud Run Job (k6 Data Loader)..."
   gcloud run jobs execute firestore-k6-loader \
       --project "$PROJECT_ID" \
@@ -232,7 +257,8 @@ step_load_initial_data() {
 }
 
 step_start_traffic() {
-  local start=$(log_step_start "Start Traffic")
+  local start
+  start=$(log_step_start "Start Traffic")
   echo "Starting Live Traffic (k6 in run mode asynchronously)..."
   gcloud run jobs execute firestore-k6-traffic \
       --project "$PROJECT_ID" \
@@ -241,27 +267,35 @@ step_start_traffic() {
 }
 
 step_initiate_migration() {
-  local start=$(log_step_start "Initiate Migration")
+  local start
+  start=$(log_step_start "Initiate Migration")
   echo "Initiating Migration Pipeline..."
   NON_INTERACTIVE=true ./migrate.sh run --source-project "$SOURCE_PROJECT" --source-db "$SOURCE_DB" --source-region "$SRC_LOCATION" --dest-project "$DEST_PROJECT" --dest-db "$DEST_DB" --workers 50
   log_step_end "Initiate Migration" "$start"
 }
 
 step_wait_for_dataflow() {
-  local start=$(log_step_start "Wait for Dataflow")
-  echo "Waiting for Dataflow Backfill to appear..."
+  local start
+  start=$(log_step_start "Wait for Dataflow")
+  echo "Waiting for Dataflow Backfill (firestoremigrationpipeline) to appear..."
   JOB_ID=""
   for i in {1..60}; do
-    JOB_ID=$(gcloud dataflow jobs list --project="$PROJECT_ID" --region="$SRC_LOCATION" --status=active --format="value(id)" --limit=1)
-    if [ -n "$JOB_ID" ]; then
+    JOB_ID=$(gcloud dataflow jobs list \
+      --project="$PROJECT_ID" \
+      --region="$SRC_LOCATION" \
+      --status=active \
+      --filter="name:firestoremigrationpipeline" \
+      --format="value(id)" \
+      --limit=1)
+    if [[ -n "$JOB_ID" ]]; then
       break
     fi
     echo "Waiting for Dataflow job to appear ($i/60)..."
     sleep 10
   done
 
-  if [ -z "$JOB_ID" ]; then
-    echo "ERROR: Failed to find active Dataflow job within 10 minutes!"
+  if [[ -z "$JOB_ID" ]]; then
+    echo "ERROR: Failed to find active firestoremigrationpipeline Dataflow job within 10 minutes!" >&2
     exit 1
   fi
 
@@ -269,10 +303,10 @@ step_wait_for_dataflow() {
   while true; do
     STATUS=$(gcloud dataflow jobs describe "$JOB_ID" --project="$PROJECT_ID" --region="$SRC_LOCATION" --format="value(currentState)")
     echo "Dataflow job state: $STATUS"
-    if [ "$STATUS" = "JOB_STATE_DONE" ]; then
+    if [[ "$STATUS" = "JOB_STATE_DONE" ]]; then
       break
-    elif [ "$STATUS" = "JOB_STATE_FAILED" ] || [ "$STATUS" = "JOB_STATE_CANCELLED" ]; then
-      echo "Dataflow job failed or was cancelled!"
+    elif [[ "$STATUS" = "JOB_STATE_FAILED" || "$STATUS" = "JOB_STATE_CANCELLED" ]]; then
+      echo "ERROR: Dataflow job failed or was cancelled ($STATUS)!" >&2
       exit 1
     fi
     sleep 30
@@ -281,35 +315,38 @@ step_wait_for_dataflow() {
 }
 
 step_validate_metrics() {
-  local start=$(log_step_start "Validate Metrics Reporting")
+  local start
+  start=$(log_step_start "Validate Metrics Reporting")
   echo "Validating that metrics are being reported..."
+  METRICS_OUT=""
   for i in {1..40}; do
-    START_TIME=$(date -u -d "5 minutes ago" +"%Y-%m-%dT%H:%M:%SZ")
-    END_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-    TOKEN=$(gcloud auth application-default print-access-token 2>/dev/null || gcloud auth print-access-token)
-    METRICS_OUT=$(curl -s -H "Authorization: Bearer $TOKEN" "https://monitoring.googleapis.com/v3/projects/${PROJECT_ID}/timeSeries?filter=metric.type%3D%22logging.googleapis.com%2Fuser%2Fmigration_doc_count%22%20AND%20metric.labels.source%3D%22live%22&interval.startTime=${START_TIME}&interval.endTime=${END_TIME}")
-    
-    echo "Debug: Metrics response: $METRICS_OUT"
-    
+    START_TIME=$(iso_utc_offset_seconds -300)
+    END_TIME=$(iso_utc_offset_seconds 0)
+    if ! METRICS_OUT=$(query_live_metrics_timeseries "$START_TIME" "$END_TIME"); then
+      echo "ERROR: Cloud Monitoring query failed while validating metrics." >&2
+      exit 1
+    fi
+
     if [[ "$METRICS_OUT" == *"\"points\""* ]]; then
       echo "Metrics are reporting successfully."
       break
     fi
-    
+
     echo "Waiting for metrics to appear ($i/40)..."
     sleep 30
   done
-  
+
   if [[ "$METRICS_OUT" != *"\"points\""* ]]; then
-    echo "ERROR: Metrics failed to report within 20 minutes!"
+    echo "ERROR: Metrics failed to report within 20 minutes!" >&2
     exit 1
   fi
-  
+
   log_step_end "Validate Metrics Reporting" "$start"
 }
 
 step_run_lag_monitor() {
-  local start=$(log_step_start "Run Lag Monitor")
+  local start
+  start=$(log_step_start "Run Lag Monitor")
   (
     cd load-tests
     mvn exec:java -Dexec.mainClass="com.google.cloud.firestore.migration.load.LagMonitor" -Dexec.classpathScope=runtime
@@ -318,7 +355,8 @@ step_run_lag_monitor() {
 }
 
 step_stop_load_generator() {
-  local start=$(log_step_start "Stop Load Generator")
+  local start
+  start=$(log_step_start "Stop Load Generator")
   echo "Stopping all active k6 Live Traffic executions..."
   ACTIVE_EXECS=$(gcloud run jobs executions list --job firestore-k6-traffic --project="$PROJECT_ID" --region "$SRC_LOCATION" --format="json" | jq -r '.[] | select(.status.completionTime == null) | .metadata.name')
   for exec_name in $ACTIVE_EXECS; do
@@ -329,35 +367,43 @@ step_stop_load_generator() {
 }
 
 step_wait_for_propagation() {
-  local start=$(log_step_start "Wait for Propagation")
+  local start
+  start=$(log_step_start "Wait for Propagation")
   echo "Waiting for writes to stop propagating (monitoring metrics)..."
+  local settled=false
   for i in {1..10}; do
-    START_TIME=$(date -u -d "2 minutes ago" +"%Y-%m-%dT%H:%M:%SZ")
-    END_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-    
-    METRICS_OUT=$(curl -s -H "Authorization: Bearer $(gcloud auth print-access-token)" "https://monitoring.googleapis.com/v3/projects/${PROJECT_ID}/timeSeries?filter=metric.type%3D%22logging.googleapis.com%2Fuser%2Fmigration_doc_count%22%20AND%20metric.labels.source%3D%22live%22&interval.startTime=${START_TIME}&interval.endTime=${END_TIME}")
-    
+    START_TIME=$(iso_utc_offset_seconds -120)
+    END_TIME=$(iso_utc_offset_seconds 0)
+
+    if ! METRICS_OUT=$(query_live_metrics_timeseries "$START_TIME" "$END_TIME"); then
+      echo "ERROR: Cloud Monitoring query failed while checking propagation." >&2
+      exit 1
+    fi
+
     if [[ "$METRICS_OUT" == *"\"points\""* ]]; then
       echo "Writes are still propagating ($i/10)..."
     else
       echo "No writes detected in the last 2 minutes. Propagation complete."
+      settled=true
       break
     fi
     sleep 30
   done
-  if [[ $i -eq 10 ]]; then
-    echo "Timed out waiting for propagation to stop or metrics are continuous. Proceeding."
+  if [[ "$settled" != "true" ]]; then
+    echo "ERROR: Timed out waiting for live write propagation to quiesce." >&2
+    exit 1
   fi
   log_step_end "Wait for Propagation" "$start"
 }
 
 step_verification() {
-  local start=$(log_step_start "Verification")
+  local start
+  start=$(log_step_start "Verification")
   (
     cd load-tests
     mkdir -p ../output
     gcloud storage buckets create "gs://run-sources-${PROJECT_ID}-${SRC_LOCATION}" --location="$SRC_LOCATION" --project="$PROJECT_ID" 2>/dev/null || true
-    echo "Running Pass 1: Sharded Hashing on Cloud Dataflow..."
+    echo "Running Sharded Verification on Cloud Dataflow..."
     mvn exec:java -Dexec.mainClass="com.google.cloud.firestore.migration.load.ParallelVerificationPipeline" \
       -Dexec.args="--runner=DataflowRunner \
       --project=$PROJECT_ID \
@@ -371,22 +417,22 @@ step_verification() {
       --destDatabase=$DEST_DB \
       --collectionName=$COLLECTION_NAME \
       --reportPath=gs://run-sources-${PROJECT_ID}-${SRC_LOCATION}/dataflow/reports/detailed-diff-report.txt"
-    
-    # Safely download the unified GCS report locally to output directory
-    gcloud storage cp gs://run-sources-${PROJECT_ID}-${SRC_LOCATION}/dataflow/reports/detailed-diff-report.txt ../output/detailed-diff-report.txt || true
+
+    gcloud storage cp "gs://run-sources-${PROJECT_ID}-${SRC_LOCATION}/dataflow/reports/detailed-diff-report.txt" ../output/detailed-diff-report.txt
   )
   log_step_end "Verification" "$start"
 }
 
 step_cleanup_databases() {
-  if [ "$NO_CLEANUP" = "true" ]; then
+  if [[ "$NO_CLEANUP" = "true" ]]; then
     echo "Skipping database cleanup as --no_cleanup is specified."
     return 0
   fi
-  local start=$(log_step_start "Cleanup Databases")
+  local start
+  start=$(log_step_start "Cleanup Databases")
   echo "Cleaning up migration infrastructure..."
-  NON_INTERACTIVE=true ./migrate.sh cleanup --source-project "$SOURCE_PROJECT" --source-region "$SRC_LOCATION" --dest-project "$DEST_PROJECT" --dest-db "$DEST_DB" || echo "Warning: Failed to cleanup migration infra"
-  if [ -z "$EXISTING_SOURCE_DB" ]; then
+  NON_INTERACTIVE=true ./migrate.sh cleanup --source-project "$SOURCE_PROJECT" --source-db "$SOURCE_DB" --source-region "$SRC_LOCATION" --dest-project "$DEST_PROJECT" --dest-db "$DEST_DB" || echo "Warning: Failed to cleanup migration infra"
+  if [[ -z "$EXISTING_SOURCE_DB" ]]; then
     echo "Deleting Source Database: $SOURCE_DB"
     gcloud firestore databases delete --project="$PROJECT_ID" --database="$SOURCE_DB" --quiet || echo "Warning: Failed to delete source DB $SOURCE_DB"
   else
@@ -401,7 +447,7 @@ step_cleanup_databases() {
 
 TOTAL_START=$(date +%s)
 
-if [ "$POPULATE_ONLY" = "true" ]; then
+if [[ "$POPULATE_ONLY" = "true" ]]; then
   step_create_databases
   step_build_artifacts
   step_deploy_resources
@@ -421,18 +467,18 @@ step_create_databases
 step_build_artifacts
 step_deploy_resources
 
-if [ -z "$EXISTING_SOURCE_DB" ]; then
-  step_start_traffic       # 1. Start background Live Traffic asynchronously (2K -> 10K QPS)
-  step_load_initial_data   # 2. Start Data Loader (10K QPS flat) and WAIT (blocks until 100M docs are loaded)
+if [[ -z "$EXISTING_SOURCE_DB" ]]; then
+  step_start_traffic
+  step_load_initial_data
 else
-  step_start_traffic &
+  step_start_traffic
 fi
 
-step_initiate_migration  # 3. Deploy GCF Live Sink and start Dataflow backfill AFTER loader finishes
+step_initiate_migration
 step_wait_for_dataflow
 step_validate_metrics
 step_run_lag_monitor
-step_stop_load_generator # 4. Stop background Live Traffic
+step_stop_load_generator
 step_wait_for_propagation
 step_verification
 

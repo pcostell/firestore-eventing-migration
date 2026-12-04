@@ -45,6 +45,7 @@ public class IntegrationTest {
     private static String srcDb;
     private static String dstDb;
     private static String srcLocation;
+    private static String computeRegion;
     private static String dstLocation;
     private static Firestore srcFirestore;
     private static Firestore dstFirestore;
@@ -72,6 +73,7 @@ public class IntegrationTest {
         if (srcLocation == null || srcLocation.isEmpty()) {
             srcLocation = "us-central1";
         }
+        computeRegion = resolveComputeRegion(srcLocation);
 
         dstLocation = System.getenv("DEST_LOCATION");
         if (dstLocation == null || dstLocation.isEmpty()) {
@@ -157,7 +159,28 @@ public class IntegrationTest {
         }
         
         try {
-            runCommand("./migrate.sh", "cleanup", "--source-project", srcProject, "--source-region", srcLocation, "--dest-project", dstProject, "--dest-db", dstDb);
+            runCommand("./migrate.sh", "cleanup",
+                    "--source-project", srcProject,
+                    "--source-db", srcDb,
+                    "--source-region", computeRegion,
+                    "--trigger-location", srcLocation,
+                    "--dest-project", dstProject,
+                    "--dest-db", dstDb);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+        
+        try {
+            if (srcFirestore != null) {
+                srcFirestore.close();
+            }
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+        try {
+            if (dstFirestore != null) {
+                dstFirestore.close();
+            }
         } catch (Exception e) {
             e.printStackTrace();
         }
@@ -176,6 +199,24 @@ public class IntegrationTest {
         }
     }
     
+    private static String resolveComputeRegion(String location) {
+        String override = System.getenv("COMPUTE_REGION");
+        if (override != null && !override.isEmpty()) {
+            return override;
+        }
+        switch (location) {
+            case "nam5":
+            case "nam7":
+            case "us-central":
+                return "us-central1";
+            case "eur3":
+            case "europe-west":
+                return "europe-west1";
+            default:
+                return location;
+        }
+    }
+
     private static void runCommand(String... command) throws Exception {
         ProcessBuilder pb = new ProcessBuilder(command);
         // Since test runs in /tests directory, execute from root:
@@ -220,6 +261,7 @@ public class IntegrationTest {
         docFields.put("bytes_field", Blob.fromBytes("bytes data".getBytes()));
         
         DocumentReference otherRef = srcFirestore.collection("other_collection").document("otherDoc");
+        otherRef.set(java.util.Collections.singletonMap("referenced", true)).get();
         docFields.put("ref_field", otherRef);
         docFields.put("geo_field", new GeoPoint(37.7749, -122.4194));
         
@@ -232,12 +274,15 @@ public class IntegrationTest {
         docFields.put("map_field", nestedMap);
         
         srcFirestore.collection("test_data").document("DocFieldsTest").set(docFields).get();
+        DataShapesScenario.writeBeforeBackfill(srcFirestore);
+        NestedSubcollectionsScenario.setupBeforeMigration(srcFirestore);
         
         System.out.println("Running migrate.sh run...");
         ProcessBuilder migratePb = new ProcessBuilder("./migrate.sh", "run", 
             "--source-project", srcProject, 
             "--source-db", srcDb, 
-            "--source-region", srcLocation,
+            "--source-region", computeRegion,
+            "--trigger-location", srcLocation,
             "--dest-project", dstProject, 
             "--dest-db", dstDb, 
             "--workers", "1");
@@ -252,7 +297,7 @@ public class IntegrationTest {
         while (jobId.isEmpty()) {
             // Check jobs
             String output = runCommandWithOutput("bash", "-c", 
-                "gcloud dataflow jobs list --project=" + dstProject + " --region=" + srcLocation + " --format='value(id,name,state)' | grep firestoremigrationpipeline | grep -i running | awk '{print $1}' | head -n 1");
+                "gcloud dataflow jobs list --project=" + dstProject + " --region=" + computeRegion + " --format='value(id,name,state)' | grep firestoremigrationpipeline | grep -i running | awk '{print $1}' | head -n 1");
             jobId = output;
             if (jobId.isEmpty()) {
                 Thread.sleep(5000);
@@ -276,11 +321,13 @@ public class IntegrationTest {
         // Update DocA to verify HWM latest update overrides setup update
         srcFirestore.collection("test_data").document("DocA").update("updatedDuring", true).get();
         srcFirestore.collection("test_data").document("DocDeleteBefore").delete().get();
+        DataShapesScenario.mutateDuringBackfill(srcFirestore);
+        NestedSubcollectionsScenario.mutateDuringMigration(srcFirestore);
         
         System.out.println("Polling Dataflow Job status for completion...");
         while (true) {
             String state = runCommandWithOutput("gcloud", "dataflow", "jobs", "describe", jobId, 
-                "--project=" + dstProject, "--region=" + srcLocation, "--format=value(currentState)");
+                "--project=" + dstProject, "--region=" + computeRegion, "--format=value(currentState)");
             
             System.out.println("Dataflow Job state: " + state);
             if ("JOB_STATE_DONE".equals(state)) {
@@ -302,6 +349,8 @@ public class IntegrationTest {
         docDeleteAfter.put("stage", "after_delete");
         srcFirestore.collection("test_data").document("DocDeleteAfter").set(docDeleteAfter).get();
         srcFirestore.collection("test_data").document("DocDeleteAfter").delete().get();
+        DataShapesScenario.writeAfterBackfill(srcFirestore);
+        NestedSubcollectionsScenario.mutateAfterMigration(srcFirestore);
         
         System.out.println("Sleeping 30s to allow Eventarc propagation...");
         Thread.sleep(30000);
@@ -341,6 +390,12 @@ public class IntegrationTest {
         DocumentReference dstRef = (DocumentReference) dstFields.get("ref_field");
         assertNotNull(dstRef);
         assertEquals("other_collection/otherDoc", dstRef.getPath());
+        assertEquals(
+            dstFirestore.collection("other_collection").document("otherDoc").toString(),
+            dstRef.toString());
+        assertTrue(
+            "Rewritten ref_field must be dereferenceable in destination DB",
+            dstRef.get().get().exists());
         
         assertEquals(new GeoPoint(37.7749, -122.4194), dstFields.getGeoPoint("geo_field"));
         
@@ -355,6 +410,9 @@ public class IntegrationTest {
         assertEquals("nested value", mapVal.get("nested_string"));
         assertEquals(false, mapVal.get("nested_bool"));
         assertTrue(mapVal.get("nested_null") == null);
+
+        DataShapesScenario.verifyAll(srcFirestore, dstFirestore);
+        NestedSubcollectionsScenario.verifyDestination(dstFirestore);
         
         System.out.println("Integration Test Verified Successfully!");
     }
