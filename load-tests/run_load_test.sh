@@ -31,6 +31,9 @@ NO_CLEANUP=false
 EXISTING_SOURCE_DB=""
 SRC_LOCATION="us-central1"
 DEST_LOCATION="us-central1"
+WORKERS="${WORKERS:-50}"
+MAX_WORKERS="${MAX_WORKERS:-}"
+WORKER_MACHINE_TYPE="${WORKER_MACHINE_TYPE:-}"
 
 usage() {
   echo "Usage: $0 [options]"
@@ -41,6 +44,9 @@ usage() {
   echo "  --no_cleanup             Do not delete the databases at the end of the test."
   echo "  --src_location LOC       Location for the source database (default: us-central1)."
   echo "  --dest_location LOC      Location for the destination database (default: us-central1)."
+  echo "  --workers N              Initial Dataflow backfill workers passed to migrate.sh (default: 50)."
+  echo "  --max_workers N          Maximum Dataflow backfill workers passed to migrate.sh (optional)."
+  echo "  --worker_machine_type T  GCE machine type for Dataflow backfill workers (optional; e.g., e2-standard-4)."
   exit 1
 }
 
@@ -51,6 +57,9 @@ while [[ "$#" -gt 0 ]]; do
         --no_cleanup) NO_CLEANUP=true ;;
         --src_location) SRC_LOCATION="$2"; shift ;;
         --dest_location) DEST_LOCATION="$2"; shift ;;
+        --workers) WORKERS="$2"; shift ;;
+        --max_workers|--max-workers) MAX_WORKERS="$2"; shift ;;
+        --worker_machine_type|--worker-machine-type) WORKER_MACHINE_TYPE="$2"; shift ;;
         -h|--help) usage ;;
         *) echo "Unknown parameter passed: $1"; usage ;;
     esac
@@ -270,7 +279,21 @@ step_initiate_migration() {
   local start
   start=$(log_step_start "Initiate Migration")
   echo "Initiating Migration Pipeline..."
-  NON_INTERACTIVE=true ./migrate.sh run --source-project "$SOURCE_PROJECT" --source-db "$SOURCE_DB" --source-region "$SRC_LOCATION" --dest-project "$DEST_PROJECT" --dest-db "$DEST_DB" --workers 50
+  local migrate_args=(
+    --source-project "$SOURCE_PROJECT"
+    --source-db "$SOURCE_DB"
+    --source-region "$SRC_LOCATION"
+    --dest-project "$DEST_PROJECT"
+    --dest-db "$DEST_DB"
+    --workers "$WORKERS"
+  )
+  if [[ -n "$MAX_WORKERS" ]]; then
+    migrate_args+=(--max-workers "$MAX_WORKERS")
+  fi
+  if [[ -n "$WORKER_MACHINE_TYPE" ]]; then
+    migrate_args+=(--worker-machine-type "$WORKER_MACHINE_TYPE")
+  fi
+  NON_INTERACTIVE=true ./migrate.sh run "${migrate_args[@]}"
   log_step_end "Initiate Migration" "$start"
 }
 
@@ -404,19 +427,28 @@ step_verification() {
     mkdir -p ../output
     gcloud storage buckets create "gs://run-sources-${PROJECT_ID}-${SRC_LOCATION}" --location="$SRC_LOCATION" --project="$PROJECT_ID" 2>/dev/null || true
     echo "Running Sharded Verification on Cloud Dataflow..."
+    local verify_args=(
+      "--runner=DataflowRunner"
+      "--project=$PROJECT_ID"
+      "--region=$SRC_LOCATION"
+      "--tempLocation=gs://run-sources-${PROJECT_ID}-${SRC_LOCATION}/dataflow/temp"
+      "--gcpTempLocation=gs://run-sources-${PROJECT_ID}-${SRC_LOCATION}/dataflow/gcp-temp"
+      "--stagingLocation=gs://run-sources-${PROJECT_ID}-${SRC_LOCATION}/dataflow/staging"
+      "--sourceProject=$SOURCE_PROJECT"
+      "--sourceDatabase=$SOURCE_DB"
+      "--destProject=$DEST_PROJECT"
+      "--destDatabase=$DEST_DB"
+      "--collectionName=$COLLECTION_NAME"
+      "--reportPath=gs://run-sources-${PROJECT_ID}-${SRC_LOCATION}/dataflow/reports/detailed-diff-report.txt"
+    )
+    if [[ -n "$MAX_WORKERS" ]]; then
+      verify_args+=("--maxNumWorkers=$MAX_WORKERS")
+    fi
+    if [[ -n "$WORKER_MACHINE_TYPE" ]]; then
+      verify_args+=("--workerMachineType=$WORKER_MACHINE_TYPE")
+    fi
     mvn exec:java -Dexec.mainClass="com.google.cloud.firestore.migration.load.ParallelVerificationPipeline" \
-      -Dexec.args="--runner=DataflowRunner \
-      --project=$PROJECT_ID \
-      --region=$SRC_LOCATION \
-      --tempLocation=gs://run-sources-${PROJECT_ID}-${SRC_LOCATION}/dataflow/temp \
-      --gcpTempLocation=gs://run-sources-${PROJECT_ID}-${SRC_LOCATION}/dataflow/gcp-temp \
-      --stagingLocation=gs://run-sources-${PROJECT_ID}-${SRC_LOCATION}/dataflow/staging \
-      --sourceProject=$SOURCE_PROJECT \
-      --sourceDatabase=$SOURCE_DB \
-      --destProject=$DEST_PROJECT \
-      --destDatabase=$DEST_DB \
-      --collectionName=$COLLECTION_NAME \
-      --reportPath=gs://run-sources-${PROJECT_ID}-${SRC_LOCATION}/dataflow/reports/detailed-diff-report.txt"
+      -Dexec.args="${verify_args[*]}"
 
     gcloud storage cp "gs://run-sources-${PROJECT_ID}-${SRC_LOCATION}/dataflow/reports/detailed-diff-report.txt" ../output/detailed-diff-report.txt
   )

@@ -357,4 +357,16 @@ public class FirestoreMigrationPipelineTest {
     assertEquals("src-project", firestoreOptions.getFirestoreProject());
     assertEquals("named-src-db", firestoreOptions.getFirestoreDb());
   }
+
+  @Test
+  public void testFormatJobSubmissionSummary_includesJobIdAndConsoleUrl() {
+    String summary =
+        FirestoreMigrationPipeline.formatJobSubmissionSummary(
+            "2026-12-04_00_00_00-1234567890", "dest-proj", "us-central1");
+    assertEquals(
+        "Submitted Dataflow backfill job: 2026-12-04_00_00_00-1234567890"
+            + System.lineSeparator()
+            + "Console URL: https://console.cloud.google.com/dataflow/jobs/us-central1/2026-12-04_00_00_00-1234567890?project=dest-proj",
+        summary);
+  }
 }

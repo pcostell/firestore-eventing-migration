@@ -63,7 +63,10 @@ usage() {
     echo "  --trigger-location LOCATION  Eventarc trigger location matching the source DB location (optional; auto-detected from source DB if omitted)"
     echo "  --dest-project ID            Destination GCP Project ID"
     echo "  --dest-db ID                 Destination Firestore Database ID"
-    echo "  --workers N                  Number of Dataflow workers (default: 5)"
+    echo "  --workers N                  Initial number of Dataflow workers (default: 5)"
+    echo "  --max-workers N              Maximum number of Dataflow workers for autoscaling (default: 100, or --workers if higher)"
+    echo "  --worker-machine-type TYPE   GCE machine type for Dataflow workers (optional; e.g., e2-standard-4)"
+    echo "  --no-use-public-ips          Disable public IP addresses on Dataflow workers (passes --usePublicIps=false)"
     echo ""
     echo "Options for 'cleanup':"
     echo "  --source-project ID          Source GCP Project ID (required)"
@@ -72,6 +75,12 @@ usage() {
     echo "  --trigger-location LOCATION  Eventarc trigger location (optional; auto-detected if omitted or searched across all locations)"
     echo "  --dest-project ID            Destination GCP Project ID"
     echo "  --dest-db ID                 Destination Firestore Database ID"
+    echo "  --async                      Do not wait for _ShadowJournal bulk-delete to finish (returns LRO immediately)"
+    echo ""
+    echo "Environment variables:"
+    echo "  NON_INTERACTIVE=true         Skip interactive (y/n) confirmation prompts"
+    echo "  SOURCE_REGION / REGION       Default value for --source-region"
+    echo "  TRIGGER_LOCATION             Default value for --trigger-location"
     exit 1
 }
 
@@ -225,6 +234,10 @@ TRIGGER_LOCATION="${TRIGGER_LOCATION:-}"
 DEST_PROJECT=""
 DEST_DB=""
 WORKERS=5
+MAX_WORKERS=""
+WORKER_MACHINE_TYPE=""
+USE_PUBLIC_IPS=true
+ASYNC_BULK_DELETE=false
 
 while [[ "$#" -gt 0 ]]; do
     case $1 in
@@ -242,6 +255,12 @@ while [[ "$#" -gt 0 ]]; do
         --dest-db=*) DEST_DB="${1#*=}" ;;
         --workers) [[ "$#" -lt 2 ]] && error "Missing value for $1"; WORKERS="$2"; shift ;;
         --workers=*) WORKERS="${1#*=}" ;;
+        --max-workers) [[ "$#" -lt 2 ]] && error "Missing value for $1"; MAX_WORKERS="$2"; shift ;;
+        --max-workers=*) MAX_WORKERS="${1#*=}" ;;
+        --worker-machine-type) [[ "$#" -lt 2 ]] && error "Missing value for $1"; WORKER_MACHINE_TYPE="$2"; shift ;;
+        --worker-machine-type=*) WORKER_MACHINE_TYPE="${1#*=}" ;;
+        --no-use-public-ips) USE_PUBLIC_IPS=false ;;
+        --async) ASYNC_BULK_DELETE=true ;;
         -h|--help) usage ;;
         *) echo "Unknown parameter passed: $1"; usage ;;
     esac
@@ -257,12 +276,36 @@ run_migration() {
         error "Source and destination databases must differ ($SOURCE_PROJECT / $SOURCE_DB)."
     fi
 
+    if ! [[ "$WORKERS" =~ ^[1-9][0-9]*$ ]]; then
+        error "--workers must be a positive integer (got '$WORKERS')."
+    fi
+    if [[ -z "$MAX_WORKERS" ]]; then
+        MAX_WORKERS=$(( WORKERS > 100 ? WORKERS : 100 ))
+    fi
+    if ! [[ "$MAX_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
+        error "--max-workers must be a positive integer (got '$MAX_WORKERS')."
+    fi
+    if [[ "$MAX_WORKERS" -lt "$WORKERS" ]]; then
+        error "--max-workers ($MAX_WORKERS) must be greater than or equal to --workers ($WORKERS)."
+    fi
+    if [[ -n "$WORKER_MACHINE_TYPE" ]] && ! [[ "$WORKER_MACHINE_TYPE" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+        error "Invalid --worker-machine-type '$WORKER_MACHINE_TYPE'."
+    fi
+
     resolve_compute_region "$SOURCE_REGION"
 
     log "Checking source database edition..."
     SRC_EDITION=$(get_db_edition "$SOURCE_PROJECT" "$SOURCE_DB")
     if [[ "$SRC_EDITION" == "ENTERPRISE" ]]; then
         error "Source database '$SOURCE_PROJECT/$SOURCE_DB' is Enterprise Edition, which does not currently support PartitionQuery backfill."
+    fi
+
+    log "Verifying destination database '$DEST_PROJECT/$DEST_DB' exists..."
+    if ! gcloud firestore databases describe \
+        --project="$DEST_PROJECT" \
+        --database="$DEST_DB" \
+        --format="value(name)" >/dev/null 2>&1; then
+        error "Destination Firestore database '$DEST_PROJECT/$DEST_DB' was not found or is not accessible. Create it first, for example: gcloud firestore databases create --project=\"$DEST_PROJECT\" --database=\"$DEST_DB\" --location=<REGION> --type=firestore-native --edition=standard"
     fi
 
     if [[ -n "$TRIGGER_LOCATION" ]]; then
@@ -291,11 +334,13 @@ run_migration() {
     log "This tool requires the following IAM permissions:"
     log " - Destination Compute Service Account ($COMPUTE_SA) must have 'roles/datastore.viewer' on Source Project ($SOURCE_PROJECT)."
 
+    local granted_dest_sa_src_viewer=false
     if confirm "Would you like to grant this permission now?"; then
         gcloud projects add-iam-policy-binding "$SOURCE_PROJECT" \
             --member="serviceAccount:${COMPUTE_SA}" \
             --role="roles/datastore.viewer" \
-            --condition=None --quiet
+            --condition=None --format=none --quiet
+        granted_dest_sa_src_viewer=true
     else
         log "Continuing, assuming permissions are already set."
     fi
@@ -311,11 +356,13 @@ run_migration() {
         gcloud projects add-iam-policy-binding "$DEST_PROJECT" \
             --member="serviceAccount:${SOURCE_COMPUTE_SA}" \
             --role="roles/datastore.user" \
-            --condition=None --quiet
-        gcloud projects add-iam-policy-binding "$SOURCE_PROJECT" \
-            --member="serviceAccount:${SOURCE_COMPUTE_SA}" \
-            --role="roles/datastore.viewer" \
-            --condition=None --quiet
+            --condition=None --format=none --quiet
+        if [[ "$SOURCE_COMPUTE_SA" != "$COMPUTE_SA" || "$granted_dest_sa_src_viewer" != "true" ]]; then
+            gcloud projects add-iam-policy-binding "$SOURCE_PROJECT" \
+                --member="serviceAccount:${SOURCE_COMPUTE_SA}" \
+                --role="roles/datastore.viewer" \
+                --condition=None --format=none --quiet
+        fi
     else
         log "Continuing, assuming permissions are already set."
     fi
@@ -430,24 +477,33 @@ run_migration() {
     done
 
     # 4. Start Dataflow Backfill
-    log "Running Dataflow Backfill using exec:java..."
+    log "Running Dataflow Backfill using exec:java (workers: $WORKERS, maxWorkers: $MAX_WORKERS${WORKER_MACHINE_TYPE:+, machineType: $WORKER_MACHINE_TYPE})..."
     mvn install -pl dataflow -am -DskipTests -q || error "Failed to compile Dataflow pipeline."
+    local dataflow_args=(
+        "--project=\"$DEST_PROJECT\""
+        "--firestoreProject=\"$SOURCE_PROJECT\""
+        "--firestoreDb=\"$SOURCE_DB\""
+        "--sourceProject=\"$SOURCE_PROJECT\""
+        "--sourceDatabase=\"$SOURCE_DB\""
+        "--destinationProject=\"$DEST_PROJECT\""
+        "--destinationDatabase=\"$DEST_DB\""
+        "--runner=DataflowRunner"
+        "--experiments=use_runner_v2"
+        "--numWorkers=\"$WORKERS\""
+        "--maxNumWorkers=\"$MAX_WORKERS\""
+        "--region=\"$COMPUTE_REGION\""
+    )
+    if [[ -n "$WORKER_MACHINE_TYPE" ]]; then
+        dataflow_args+=("--workerMachineType=\"$WORKER_MACHINE_TYPE\"")
+    fi
+    if [[ "$USE_PUBLIC_IPS" == "false" ]]; then
+        dataflow_args+=("--usePublicIps=false")
+    fi
     mvn exec:java -pl dataflow \
         -Dexec.mainClass="com.google.cloud.firestore.migration.FirestoreMigrationPipeline" \
-        -Dexec.args="--project=\"$DEST_PROJECT\" \
-        --firestoreProject=\"$SOURCE_PROJECT\" \
-        --firestoreDb=\"$SOURCE_DB\" \
-        --sourceProject=\"$SOURCE_PROJECT\" \
-        --sourceDatabase=\"$SOURCE_DB\" \
-        --destinationProject=\"$DEST_PROJECT\" \
-        --destinationDatabase=\"$DEST_DB\" \
-        --runner=DataflowRunner \
-        --experiments=use_runner_v2 \
-        --numWorkers=\"$WORKERS\" \
-        --maxNumWorkers=2000 \
-        --region=\"$COMPUTE_REGION\""
+        -Dexec.args="${dataflow_args[*]}"
 
-    log "Migration run initiated successfully. Monitor the Dataflow job in the Cloud Console."
+    log "Migration run initiated asynchronously. Monitor progress with: gcloud dataflow jobs list --project=\"$DEST_PROJECT\" --region=\"$COMPUTE_REGION\""
 }
 
 cleanup_migration() {
@@ -507,7 +563,7 @@ cleanup_migration() {
     TRIGGERS=$(gcloud eventarc triggers list \
         --project="$SOURCE_PROJECT" \
         --location="$eventarc_list_location" \
-        --filter="destination.cloudRun.service=firestore-migration-sink AND destination.cloudRun.region=$COMPUTE_REGION" \
+        --filter="(destination.cloudRun.service=firestore-migration-sink AND destination.cloudRun.region=$COMPUTE_REGION) OR destination.cloudFunction=projects/$SOURCE_PROJECT/locations/$COMPUTE_REGION/functions/firestore-migration-sink" \
         --format="value(name)" 2>/dev/null || true)
     if [[ -n "$TRIGGERS" ]]; then
         if confirm "Delete Eventarc triggers associated with firestore-migration-sink?"; then
@@ -556,12 +612,22 @@ cleanup_migration() {
         log "Destination database is Enterprise edition. Please manually perform a drop collection for '_ShadowJournal' rather than initiating bulk-delete."
     else
         if confirm "Delete all documents in the '_ShadowJournal' collection group?"; then
-            log "Performing bulk delete of _ShadowJournal collection group..."
-            gcloud alpha firestore bulk-delete \
-                --collection-ids="_ShadowJournal" \
-                --project="$DEST_PROJECT" \
-                --database="$DEST_DB" \
+            local bulk_delete_args=(
+                --collection-ids="_ShadowJournal"
+                --project="$DEST_PROJECT"
+                --database="$DEST_DB"
                 --quiet
+            )
+            if [[ "$ASYNC_BULK_DELETE" == "true" ]]; then
+                log "Starting asynchronous bulk delete of _ShadowJournal collection group..."
+                bulk_delete_args+=(--async)
+            else
+                log "Performing bulk delete of _ShadowJournal collection group (pass --async to return immediately)..."
+            fi
+            gcloud alpha firestore bulk-delete "${bulk_delete_args[@]}"
+            if [[ "$ASYNC_BULK_DELETE" == "true" ]]; then
+                log "Monitor bulk-delete progress with: gcloud firestore operations list --project=\"$DEST_PROJECT\" --database=\"$DEST_DB\""
+            fi
         fi
     fi
 

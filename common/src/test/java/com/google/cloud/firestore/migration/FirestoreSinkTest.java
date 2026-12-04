@@ -579,4 +579,61 @@ public class FirestoreSinkTest {
     verify(client, never()).commit(any(CommitRequest.class));
     verify(client, times(1)).rollback(any(RollbackRequest.class));
   }
+
+  @Test
+  public void testProcessBatch_concurrentTransactionsRecordMetricsOnCallingThread() {
+    mockJournalStore(Collections.emptyMap());
+    CommitResponse okResponse =
+        CommitResponse.newBuilder()
+            .setCommitTime(com.google.protobuf.Timestamp.newBuilder().setSeconds(200).build())
+            .build();
+    when(client.commit(any(CommitRequest.class))).thenReturn(okResponse);
+
+    Thread callerThread = Thread.currentThread();
+    java.util.List<Thread> metricThreads =
+        Collections.synchronizedList(new java.util.ArrayList<>());
+    java.util.List<String> opThreads = Collections.synchronizedList(new java.util.ArrayList<>());
+
+    MigrationMetrics threadCapturingMetrics =
+        new MigrationMetrics() {
+          @Override
+          public void recordOperation(Operation op) {
+            metricThreads.add(Thread.currentThread());
+            opThreads.add(op.name() + "@" + Thread.currentThread().getName());
+          }
+
+          @Override
+          public void recordLag(long lagMillis) {
+            metricThreads.add(Thread.currentThread());
+          }
+
+          @Override
+          public void recordPotentialLag(long lagMillis) {
+            metricThreads.add(Thread.currentThread());
+          }
+        };
+
+    try (FirestoreSink concurrentSink =
+        new FirestoreSink(client, threadCapturingMetrics, "test-project", "(default)", 4)) {
+      java.util.List<FirestoreSink.Mutation> batch = new java.util.ArrayList<>();
+      for (int i = 0; i < 8; i++) {
+        Document doc =
+            Document.newBuilder()
+                .setName("projects/test-project/databases/(default)/documents/items/doc-" + i)
+                .setUpdateTime(com.google.protobuf.Timestamp.newBuilder().setSeconds(100).build())
+                .build();
+        batch.add(toMutation(doc));
+      }
+      concurrentSink.processBatch(batch);
+    }
+
+    assertEquals(8, opThreads.size());
+    assertEquals(16, metricThreads.size()); // 8 recordOperation + 8 recordLag
+    for (Thread t : metricThreads) {
+      assertEquals(
+          "Beam thread-local MetricsEnvironment requires recording metrics on the calling thread",
+          callerThread,
+          t);
+    }
+  }
 }

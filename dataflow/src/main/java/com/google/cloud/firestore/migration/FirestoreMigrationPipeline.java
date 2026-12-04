@@ -18,9 +18,11 @@ package com.google.cloud.firestore.migration;
 
 import com.google.cloud.firestore.v1.FirestoreClient;
 import java.io.IOException;
-import org.apache.beam.sdk.Pipeline;
-import org.apache.beam.sdk.options.Description;
+import org.apache.beam.runners.dataflow.DataflowPipelineJob;
 import org.apache.beam.runners.dataflow.options.DataflowPipelineOptions;
+import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.PipelineResult;
+import org.apache.beam.sdk.options.Description;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.Validation.Required;
 import org.apache.beam.sdk.transforms.DoFn;
@@ -75,7 +77,23 @@ public class FirestoreMigrationPipeline {
     extractAndFilterDocuments(responses)
         .apply("WriteWithHWM", ParDo.of(new WriteWithHWMFn(options.getDestinationProject(), options.getDestinationDatabase())));
 
-    p.run();
+    PipelineResult result = p.run();
+    if (result instanceof DataflowPipelineJob) {
+      String jobId = ((DataflowPipelineJob) result).getJobId();
+      System.out.println(formatJobSubmissionSummary(jobId, options.getProject(), options.getRegion()));
+    }
+  }
+
+  static String formatJobSubmissionSummary(String jobId, String project, String region) {
+    return "Submitted Dataflow backfill job: "
+        + jobId
+        + System.lineSeparator()
+        + "Console URL: https://console.cloud.google.com/dataflow/jobs/"
+        + region
+        + "/"
+        + jobId
+        + "?project="
+        + project;
   }
 
   /**
