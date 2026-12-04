@@ -122,6 +122,14 @@ case "$1 ${2:-} ${3:-}" in
                 --format=*) fmt="${arg#*=}" ;;
             esac
         done
+        if [[ "$fmt" == "value(name)" ]]; then
+            if [[ "${STUB_DEST_DB_MISSING:-false}" == "true" ]]; then
+                echo "ERROR: NOT_FOUND: Database does not exist" >&2
+                exit 1
+            fi
+            echo "projects/${proj}/databases/${db}"
+            exit 0
+        fi
         if [[ "$fmt" == "value(locationId)" ]]; then
             if [[ "${STUB_DESCRIBE_FAIL:-false}" == "true" ]]; then
                 echo "ERROR: permission denied" >&2
@@ -244,7 +252,7 @@ start_test() {
     : > "$TEST_LOG"
     rm -f "$TMP_ROOT/curl_time_step"
     rm -rf "$WORKDIR/staging-deploy" "$WORKDIR/functions-java/target"
-    unset STUB_SRC_LOCATION_ID STUB_SRC_EDITION STUB_DEST_EDITION STUB_DESCRIBE_FAIL STUB_EVENTARC_TRIGGERS STUB_ACTIVE_DATAFLOW_JOBS
+    unset STUB_SRC_LOCATION_ID STUB_SRC_EDITION STUB_DEST_EDITION STUB_DESCRIBE_FAIL STUB_DEST_DB_MISSING STUB_EVENTARC_TRIGGERS STUB_ACTIVE_DATAFLOW_JOBS
     unset SOURCE_REGION REGION TRIGGER_LOCATION
 }
 
@@ -713,6 +721,243 @@ if OUT=$(run_migrate cleanup \
     fi
 else
     fail_test "Cleanup failed unexpectedly in NON_INTERACTIVE mode: $OUT"
+fi
+
+# --- Test 17: Default maxNumWorkers=100 (or --workers if higher) and omitted workerMachineType ---
+start_test "Run defaults --maxNumWorkers to 100 and omits --workerMachineType when unset"
+export STUB_SRC_LOCATION_ID="us-central1"
+if run_migrate run \
+    --source-project src-proj \
+    --source-db src-db \
+    --source-region us-central1 \
+    --dest-project dst-proj \
+    --dest-db dst-db >/dev/null; then
+    assert_line_matches "mvn exec:java -pl dataflow" '--numWorkers="5"' "default numWorkers is 5" &&
+    assert_line_matches "mvn exec:java -pl dataflow" '--maxNumWorkers="100"' "default maxNumWorkers is 100" &&
+    assert_log_not_contains "--workerMachineType=" "workerMachineType omitted by default" &&
+    pass_test
+else
+    fail_test "migrate.sh run failed default worker flag check"
+fi
+
+start_test "Run raises default --maxNumWorkers to --workers when --workers > 100 and --max-workers is omitted"
+export STUB_SRC_LOCATION_ID="us-central1"
+if run_migrate run \
+    --source-project src-proj \
+    --source-db src-db \
+    --source-region us-central1 \
+    --dest-project dst-proj \
+    --dest-db dst-db \
+    --workers 150 >/dev/null; then
+    assert_line_matches "mvn exec:java -pl dataflow" '--numWorkers="150"' "numWorkers is 150" &&
+    assert_line_matches "mvn exec:java -pl dataflow" '--maxNumWorkers="150"' "default maxNumWorkers raised to 150" &&
+    pass_test
+else
+    fail_test "migrate.sh run failed high --workers default maxNumWorkers check"
+fi
+
+# --- Test 18: Explicit --max-workers and --worker-machine-type (space and '=' forms) ---
+start_test "Run forwards --max-workers and --worker-machine-type (space-separated)"
+export STUB_SRC_LOCATION_ID="us-central1"
+if run_migrate run \
+    --source-project src-proj \
+    --source-db src-db \
+    --source-region us-central1 \
+    --dest-project dst-proj \
+    --dest-db dst-db \
+    --workers 10 \
+    --max-workers 50 \
+    --worker-machine-type e2-standard-4 >/dev/null; then
+    assert_line_matches "mvn exec:java -pl dataflow" '--numWorkers="10"' "forwards numWorkers=10" &&
+    assert_line_matches "mvn exec:java -pl dataflow" '--maxNumWorkers="50"' "forwards maxNumWorkers=50" &&
+    assert_line_matches "mvn exec:java -pl dataflow" '--workerMachineType="e2-standard-4"' "forwards workerMachineType=e2-standard-4" &&
+    pass_test
+else
+    fail_test "migrate.sh run failed explicit worker flags check"
+fi
+
+start_test "Run forwards --max-workers= and --worker-machine-type= ('=' form)"
+export STUB_SRC_LOCATION_ID="us-central1"
+if run_migrate run \
+    --source-project src-proj \
+    --source-db src-db \
+    --source-region us-central1 \
+    --dest-project dst-proj \
+    --dest-db dst-db \
+    --workers=50 \
+    --max-workers=50 \
+    --worker-machine-type=n2d-standard-8 >/dev/null; then
+    assert_line_matches "mvn exec:java -pl dataflow" '--numWorkers="50"' "forwards numWorkers=50" &&
+    assert_line_matches "mvn exec:java -pl dataflow" '--maxNumWorkers="50"' "forwards maxNumWorkers=50" &&
+    assert_line_matches "mvn exec:java -pl dataflow" '--workerMachineType="n2d-standard-8"' "forwards workerMachineType=n2d-standard-8" &&
+    pass_test
+else
+    fail_test "migrate.sh run failed '=' worker flags check"
+fi
+
+# --- Test 19: Validation errors on worker flags ---
+start_test "Run fails fast when --max-workers is less than --workers"
+ERR_OUT=""
+if ERR_OUT=$(run_migrate run \
+    --source-project src-proj \
+    --source-db src-db \
+    --source-region us-central1 \
+    --dest-project dst-proj \
+    --dest-db dst-db \
+    --workers 50 \
+    --max-workers 10 2>&1); then
+    fail_test "Expected non-zero exit when --max-workers < --workers"
+else
+    if echo "$ERR_OUT" | grep -Fq "must be greater than or equal to --workers"; then
+        assert_log_not_contains "gcloud functions deploy" "must fail before deploying" &&
+        pass_test
+    else
+        fail_test "Unexpected error message: $ERR_OUT"
+    fi
+fi
+
+start_test "Run fails fast on non-numeric --max-workers"
+ERR_OUT=""
+if ERR_OUT=$(run_migrate run \
+    --source-project src-proj \
+    --source-db src-db \
+    --source-region us-central1 \
+    --dest-project dst-proj \
+    --dest-db dst-db \
+    --max-workers abc 2>&1); then
+    fail_test "Expected non-zero exit on non-numeric --max-workers"
+else
+    if echo "$ERR_OUT" | grep -Fq -- "--max-workers must be a positive integer"; then
+        pass_test
+    else
+        fail_test "Unexpected error message: $ERR_OUT"
+    fi
+fi
+
+start_test "Run fails fast on missing value for --max-workers"
+ERR_OUT=""
+if ERR_OUT=$(run_migrate run \
+    --source-project src-proj \
+    --source-db src-db \
+    --source-region us-central1 \
+    --dest-project dst-proj \
+    --dest-db dst-db \
+    --max-workers 2>&1); then
+    fail_test "Expected non-zero exit when --max-workers value is missing"
+else
+    if echo "$ERR_OUT" | grep -Fq "Missing value for --max-workers"; then
+        pass_test
+    else
+        fail_test "Unexpected error message: $ERR_OUT"
+    fi
+fi
+
+start_test "Run fails fast on missing value for --worker-machine-type"
+ERR_OUT=""
+if ERR_OUT=$(run_migrate run \
+    --source-project src-proj \
+    --source-db src-db \
+    --source-region us-central1 \
+    --dest-project dst-proj \
+    --dest-db dst-db \
+    --worker-machine-type 2>&1); then
+    fail_test "Expected non-zero exit when --worker-machine-type value is missing"
+else
+    if echo "$ERR_OUT" | grep -Fq "Missing value for --worker-machine-type"; then
+        pass_test
+    else
+        fail_test "Unexpected error message: $ERR_OUT"
+    fi
+fi
+
+start_test "Run fails fast on invalid --worker-machine-type with whitespace"
+ERR_OUT=""
+if ERR_OUT=$(run_migrate run \
+    --source-project src-proj \
+    --source-db src-db \
+    --source-region us-central1 \
+    --dest-project dst-proj \
+    --dest-db dst-db \
+    --worker-machine-type "e2-standard-4 --evil" 2>&1); then
+    fail_test "Expected non-zero exit on invalid --worker-machine-type"
+else
+    if echo "$ERR_OUT" | grep -Fq "Invalid --worker-machine-type"; then
+        pass_test
+    else
+        fail_test "Unexpected error message: $ERR_OUT"
+    fi
+fi
+
+# --- Test 20: Missing destination DB fails fast before deployment ---
+start_test "Missing destination database fails fast with creation hint before deployment"
+export STUB_DEST_DB_MISSING="true"
+ERR_OUT=""
+if ERR_OUT=$(run_migrate run \
+    --source-project src-proj \
+    --source-db src-db \
+    --source-region us-central1 \
+    --dest-project dst-proj \
+    --dest-db missing-dst-db 2>&1); then
+    fail_test "Expected non-zero exit when destination DB is missing"
+else
+    if echo "$ERR_OUT" | grep -Fq "gcloud firestore databases create"; then
+        assert_log_not_contains "gcloud functions deploy" "must fail before deploying function" &&
+        assert_log_not_contains "gcloud logging metrics create" "must fail before creating metrics" &&
+        pass_test
+    else
+        fail_test "Expected creation hint in error message: $ERR_OUT"
+    fi
+fi
+
+# --- Test 21: --no-use-public-ips forwards --usePublicIps=false ---
+start_test "Run forwards --no-use-public-ips as --usePublicIps=false to Dataflow"
+export STUB_SRC_LOCATION_ID="us-central1"
+if run_migrate run \
+    --source-project src-proj \
+    --source-db src-db \
+    --source-region us-central1 \
+    --dest-project dst-proj \
+    --dest-db dst-db \
+    --no-use-public-ips >/dev/null; then
+    assert_line_matches "mvn exec:java -pl dataflow" "--usePublicIps=false" "forwards --usePublicIps=false" &&
+    assert_line_matches "gcloud projects add-iam-policy-binding" "--format=none" "suppresses verbose IAM YAML dump" &&
+    pass_test
+else
+    fail_test "migrate.sh run failed --no-use-public-ips check"
+fi
+
+# --- Test 22: Same-project run avoids duplicate roles/datastore.viewer grant ---
+start_test "Same-project run does not duplicate roles/datastore.viewer IAM binding"
+export STUB_SRC_LOCATION_ID="us-central1"
+if run_migrate run \
+    --source-project same-proj \
+    --source-db src-db \
+    --source-region us-central1 \
+    --dest-project same-proj \
+    --dest-db dst-db >/dev/null; then
+    VIEWER_COUNT=$(grep -c -- "--role=roles/datastore.viewer" "$TEST_LOG" || true)
+    if [[ "$VIEWER_COUNT" -eq 1 ]]; then
+        pass_test
+    else
+        fail_test "Expected exactly 1 roles/datastore.viewer binding in same-project mode, got $VIEWER_COUNT"
+    fi
+else
+    fail_test "migrate.sh run failed in same-project mode"
+fi
+
+# --- Test 23: Cleanup matches Gen2 destination.cloudFunction and forwards --async ---
+start_test "Cleanup filter matches Gen2 destination.cloudFunction and --async passes through to bulk-delete"
+if run_migrate cleanup \
+    --source-project src-proj \
+    --source-region us-central1 \
+    --dest-project dst-proj \
+    --dest-db dst-db \
+    --async >/dev/null; then
+    assert_line_matches "gcloud eventarc triggers list" "destination.cloudFunction=projects/src-proj/locations/us-central1/functions/firestore-migration-sink" "matches Gen2 cloudFunction triggers" &&
+    assert_line_matches "gcloud alpha firestore bulk-delete" "--async" "passes --async to bulk-delete" &&
+    pass_test
+else
+    fail_test "migrate.sh cleanup failed Gen2 filter / --async check"
 fi
 
 echo ""

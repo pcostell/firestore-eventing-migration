@@ -149,8 +149,25 @@ public class FirestoreSink implements AutoCloseable {
     process(doc.getName(), commitTime, doc);
   }
 
+  private static final class MutationOutcome {
+    final MigrationMetrics.Operation operation;
+    final long lagMillis;
+
+    MutationOutcome(MigrationMetrics.Operation operation, long lagMillis) {
+      this.operation = operation;
+      this.lagMillis = lagMillis;
+    }
+  }
+
+  private void recordOutcome(MutationOutcome outcome) {
+    metrics.recordOperation(outcome.operation);
+    if (outcome.lagMillis >= 0L) {
+      metrics.recordLag(outcome.lagMillis);
+    }
+  }
+
   public void process(String fullPath, Timestamp commitTime, Document doc) {
-    processSingleMutation(new Mutation(fullPath, commitTime, doc));
+    recordOutcome(processSingleMutation(new Mutation(fullPath, commitTime, doc)));
   }
 
   public void processBatch(List<Mutation> mutations) {
@@ -159,7 +176,7 @@ public class FirestoreSink implements AutoCloseable {
     }
 
     if (mutations.size() == 1) {
-      processSingleMutation(mutations.get(0));
+      recordOutcome(processSingleMutation(mutations.get(0)));
       return;
     }
 
@@ -179,7 +196,7 @@ public class FirestoreSink implements AutoCloseable {
     }
 
     if (deduplicated.size() == 1) {
-      processSingleMutation(deduplicated.values().iterator().next());
+      recordOutcome(processSingleMutation(deduplicated.values().iterator().next()));
       return;
     }
 
@@ -191,21 +208,23 @@ public class FirestoreSink implements AutoCloseable {
 
     if (candidates.size() == 1 || maxConcurrency == 1) {
       for (Mutation candidate : candidates) {
-        processSingleMutation(candidate);
+        recordOutcome(processSingleMutation(candidate));
       }
       return;
     }
 
     // 3. Execute remaining documents concurrently, each in an isolated 1-doc transaction.
-    List<CompletableFuture<Void>> futures = new ArrayList<>(candidates.size());
+    // Record metrics on the calling thread after joining so thread-local metric sinks
+    // (such as Apache Beam's MetricsEnvironment inside Dataflow DoFns) receive updates.
+    List<CompletableFuture<MutationOutcome>> futures = new ArrayList<>(candidates.size());
     for (Mutation candidate : candidates) {
-      futures.add(CompletableFuture.runAsync(() -> processSingleMutation(candidate), executor));
+      futures.add(CompletableFuture.supplyAsync(() -> processSingleMutation(candidate), executor));
     }
 
     RuntimeException firstFailure = null;
-    for (CompletableFuture<Void> future : futures) {
+    for (CompletableFuture<MutationOutcome> future : futures) {
       try {
-        future.join();
+        recordOutcome(future.join());
       } catch (CompletionException ce) {
         Throwable cause = ce.getCause();
         RuntimeException runtimeCause =
@@ -280,13 +299,13 @@ public class FirestoreSink implements AutoCloseable {
     return remaining;
   }
 
-  private void processSingleMutation(Mutation mut) {
+  private MutationOutcome processSingleMutation(Mutation mut) {
     String fullPath = mut.getFullPath();
     String journalPath = getJournalPath(fullPath);
     String destFullPath = getDestFullPath(fullPath);
     Timestamp commitTime = mut.getCommitTime();
 
-    RetryHelper.runWithRetries(
+    return RetryHelper.runWithRetries(
         context -> {
           ByteString transactionId = null;
           boolean commitAttempted = false;
@@ -373,21 +392,20 @@ public class FirestoreSink implements AutoCloseable {
               commitAttempted = true;
               CommitResponse commitResponse = client.commit(commitBuilder.build());
 
-              // Emit metrics strictly after commit succeeds.
-              metrics.recordOperation(op);
+              // Return outcome strictly after commit succeeds; caller records on its own thread.
               long destCommitMillis = timestampToMillis(commitResponse.getCommitTime());
-              metrics.recordLag(Math.max(0L, destCommitMillis - timestampToMillis(commitTime)));
+              long lagMillis = Math.max(0L, destCommitMillis - timestampToMillis(commitTime));
               logger.fine("Committed 1 document transaction for " + destFullPath);
+              return new MutationOutcome(op, lagMillis);
             } else {
               client.rollback(
                   RollbackRequest.newBuilder()
                       .setDatabase(destDbPath)
                       .setTransaction(transactionId)
                       .build());
-              metrics.recordOperation(noopOperation(mut));
               logger.fine("Rolled back 1-doc NOOP transaction for " + destFullPath);
+              return new MutationOutcome(noopOperation(mut), -1L);
             }
-            return null;
           } catch (Exception e) {
             if (!commitAttempted) {
               if (transactionId != null && !transactionId.isEmpty()) {

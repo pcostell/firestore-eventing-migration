@@ -29,7 +29,7 @@
                 "targetAxis": "Y1",
                 "timeSeriesQuery": {
                   "outputFullDuration": false,
-                  "prometheusQuery": "sum by (op) (sum_over_time({\"logging.googleapis.com/user/migration_doc_count\", source=\"live\"}[1m])) / 60",
+                  "prometheusQuery": "sum by (op) (sum_over_time({\"logging.googleapis.com/user/migration_doc_count\", monitored_resource=\"cloud_run_revision\", source=\"live\"}[1m])) / 60",
                   "unitOverride": ""
                 }
               }
@@ -59,7 +59,7 @@
               {
                 "breakdowns": [],
                 "dimensions": [],
-                "legendTemplate": "Max Lag Time",
+                "legendTemplate": "Mean Lag Time",
                 "measures": [],
                 "plotType": "LINE",
                 "sort": [],
@@ -143,20 +143,34 @@
             "chartOptions": {
               "displayHorizontal": false,
               "mode": "COLOR",
-              "showLegend": false
+              "showLegend": true
             },
             "dataSets": [
               {
                 "breakdowns": [],
                 "dimensions": [],
-                "legendTemplate": "",
+                "legendTemplate": "Writes - ${metric.labels.database_id}",
                 "measures": [],
                 "plotType": "LINE",
                 "sort": [],
                 "targetAxis": "Y1",
                 "timeSeriesQuery": {
                   "outputFullDuration": false,
-                  "prometheusQuery": "sum by (\"database_id\")(rate({\"__name__\"=\"firestore.googleapis.com/document/write_ops_count\",\"monitored_resource\"=\"firestore.googleapis.com/Database\"}[${__interval}]))\nor\nsum by (\"database_id\")(rate({\"__name__\"=\"firestore.googleapis.com/document/delete_ops_count\",\"monitored_resource\"=\"firestore.googleapis.com/Database\"}[${__interval}]))\n",
+                  "prometheusQuery": "sum by (\"database_id\")(rate({\"__name__\"=\"firestore.googleapis.com/document/write_ops_count\",\"monitored_resource\"=\"firestore.googleapis.com/Database\"}[${__interval}]))",
+                  "unitOverride": ""
+                }
+              },
+              {
+                "breakdowns": [],
+                "dimensions": [],
+                "legendTemplate": "Deletes - ${metric.labels.database_id}",
+                "measures": [],
+                "plotType": "LINE",
+                "sort": [],
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "outputFullDuration": false,
+                  "prometheusQuery": "sum by (\"database_id\")(rate({\"__name__\"=\"firestore.googleapis.com/document/delete_ops_count\",\"monitored_resource\"=\"firestore.googleapis.com/Database\"}[${__interval}]))",
                   "unitOverride": ""
                 }
               }
